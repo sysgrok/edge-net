@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.0] - 2026-11-28
 * Fix: the HTTP server and client abort a connection whose close fails, for example on a timeout, so that the peer gets a reset instead of a connection that is never closed
 * Unit tests for `Method`, `Headers`, the connection and body type resolution, the WebSocket upgrade helpers, and the request/response header and body I/O
 * Fix: reduce the memory taken by the HTTP server by 2x (#105)

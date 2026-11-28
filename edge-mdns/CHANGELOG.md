@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.0] - 2026-11-28
 * Unit tests for the host and service responders
 * A fix for `DoubleEndedIterator` (#104)
 * `Host` and `Service` records carry the cache-flush bit (RFC 6762 §10.2); other `HostAnswers` mark their unique records with the new `CLASS_IN_UNIQUE`

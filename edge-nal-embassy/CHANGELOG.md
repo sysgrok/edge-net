@@ -5,9 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.1] - 2026-11-28
 * Fix: `TcpBuffers` and `UdpBuffers` handed out the buffers of a pool slot via references to the whole slot, aliasing each other - undefined behavior flagged by Miri; the buffers are now addressed via raw pointers projected from the slot
 * Unit tests for the socket buffers pool, runnable under Miri (`cargo miri test -p edge-nal-embassy --all-features`); CI runs them under Miri
+* New `slaac` feature, passed through to `embassy-net`
 * Fix: `TcpAccept::accept` panicked when a connection closed (a reset, or the interface losing its address) before `accept` returned it; it now listens for the next connection (#112)
 * Fix: `TcpAccept::accept` returned the local address instead of the peer's
 * Fix: a peer that went quiet during the handshake held a socket that `accept` waits on for good; `accept` gives up on it after 10 s

@@ -2,22 +2,34 @@
 //! traits (`UdpSend` / `UdpReceive` / `Readable` / `MulticastV4` / `MulticastV6` / `UdpSplit`)
 //! over OpenThread (Thread), by wrapping the `openthread` crate's `OpenThread` handle and its
 //! `UdpSocket`.
+//!
+//! With the `tcp` feature, also of the TCP factory traits (`TcpConnect` / `TcpBind` /
+//! `TcpAccept`) and socket traits (`Read` / `Write` / `Readable` / `TcpShutdown` / `TcpSplit`),
+//! over the `openthread` crate's `TcpSocket` and `TcpListener`.
 #![no_std]
 #![allow(async_fn_in_trait)]
 #![allow(clippy::uninlined_format_args)]
 
 use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
-use openthread::sys::otError_OT_ERROR_FAILED;
+use edge_nal::io::ErrorKind;
+
+use openthread::sys::otError_OT_ERROR_NOT_IMPLEMENTED;
 use openthread::{OpenThread, OtError, UdpSocket};
+
+#[cfg(feature = "tcp")]
+pub use tcp::*;
 
 // This mod MUST go first, so that the others see its macros.
 pub(crate) mod fmt;
 
-/// An `edge-nal` error wrapping `openthread`'s `OtError`.
+#[cfg(feature = "tcp")]
+mod tcp;
+
+/// An `edge-nal` error wrapping `openthread`'s `OtError`, and reporting its `ErrorKind`.
 ///
-/// This newtype is needed because the orphan rule forbids implementing `edge-nal`'s (foreign)
-/// `io::Error` trait directly on `openthread`'s (foreign) `OtError`.
+/// A newtype rather than `OtError` itself, so that this crate does not depend on `openthread`
+/// using the same `embedded-io-async` version as `edge-nal`.
 #[derive(Debug)]
 pub struct OtNalError(OtError);
 
@@ -43,9 +55,8 @@ impl core::fmt::Display for OtNalError {
 impl core::error::Error for OtNalError {}
 
 impl edge_nal::io::Error for OtNalError {
-    fn kind(&self) -> edge_nal::io::ErrorKind {
-        // TODO
-        edge_nal::io::ErrorKind::Other
+    fn kind(&self) -> ErrorKind {
+        edge_nal::io::Error::kind(&self.0)
     }
 }
 
@@ -300,9 +311,48 @@ impl edge_nal::MulticastV6 for &OtUdpSocket<'_> {
 
 impl edge_nal::UdpSocket for &OtUdpSocket<'_> {}
 
+/// Thread is IPv6-only, so IPv4 addresses are unsupported.
 fn socket_addr_v6(addr: SocketAddr) -> Result<SocketAddrV6, OtNalError> {
     match addr {
-        SocketAddr::V4(_) => Err(OtNalError(OtError::new(otError_OT_ERROR_FAILED))),
+        SocketAddr::V4(_) => Err(OtNalError(OtError::new(otError_OT_ERROR_NOT_IMPLEMENTED))),
         SocketAddr::V6(v6) => Ok(v6),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+
+    use edge_nal::io::{Error, ErrorKind};
+
+    use openthread::sys::{
+        otError_OT_ERROR_ABORT, otError_OT_ERROR_FAILED, otError_OT_ERROR_REJECTED,
+        otError_OT_ERROR_RESPONSE_TIMEOUT,
+    };
+    use openthread::OtError;
+
+    use super::{socket_addr_v6, OtNalError};
+
+    #[test]
+    fn tcp_errors_have_their_kinds() {
+        let kind = |code| OtNalError(OtError::new(code)).kind();
+
+        assert_eq!(
+            kind(otError_OT_ERROR_REJECTED),
+            ErrorKind::ConnectionRefused
+        );
+        assert_eq!(kind(otError_OT_ERROR_ABORT), ErrorKind::ConnectionReset);
+        assert_eq!(kind(otError_OT_ERROR_RESPONSE_TIMEOUT), ErrorKind::TimedOut);
+        assert_eq!(kind(otError_OT_ERROR_FAILED), ErrorKind::Other);
+    }
+
+    #[test]
+    fn ipv4_addresses_are_unsupported() {
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 80));
+
+        assert_eq!(
+            socket_addr_v6(addr).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
     }
 }

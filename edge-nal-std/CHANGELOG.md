@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+* Breaking: on ESP-IDF, the `async-io-mini` feature is now required, because `async-io` can deadlock when threads run at different priorities ([async-io#260](https://github.com/smol-rs/async-io/issues/260))
+* `async-io` is no longer a dependency on ESP-IDF
+
 ## [0.8.0] - 2026-06-25
 * Breaking: new trait: `UdpSplitMulticast` which is now required on the socket provided by `UdpBind` and `UdpConnect`
 * Remove the unused `heapless` and `log` dependencies

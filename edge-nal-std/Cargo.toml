@@ -17,7 +17,9 @@ categories = [
 [dependencies]
 embedded-io-async = { workspace = true, features = ["std"] }
 edge-nal = { workspace = true }
-async-io = "2"
 async-io-mini = { version = "0.4", optional = true }
 futures-lite = "2"
 libc = "0.2"
+
+[target.'cfg(not(target_os = "espidf"))'.dependencies]
+async-io = "2"

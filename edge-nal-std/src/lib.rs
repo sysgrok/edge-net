@@ -3,6 +3,13 @@
 #![allow(clippy::uninlined_format_args)]
 #![allow(unknown_lints)]
 
+#[cfg(all(target_os = "espidf", not(feature = "async-io-mini")))]
+compile_error!(
+    "On ESP-IDF, enable the `async-io-mini` feature of `edge-nal-std` (or of `edge-net`). \
+     With `async-io`, the application can deadlock when threads run at different priorities, \
+     as they do on FreeRTOS. See https://github.com/smol-rs/async-io/issues/260"
+);
+
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::ops::Deref;
 use core::pin::pin;
@@ -10,9 +17,10 @@ use core::pin::pin;
 use std::io;
 use std::net::{self, Shutdown, TcpStream, ToSocketAddrs, UdpSocket as StdUdpSocket};
 
-#[cfg(not(feature = "async-io-mini"))]
+// On ESP-IDF, `async-io` is not a dependency, so it is always `async-io-mini`
+#[cfg(not(any(feature = "async-io-mini", target_os = "espidf")))]
 use async_io::Async;
-#[cfg(feature = "async-io-mini")]
+#[cfg(any(feature = "async-io-mini", target_os = "espidf"))]
 use async_io_mini::Async;
 
 use futures_lite::io::{AsyncReadExt, AsyncWriteExt};
@@ -111,12 +119,7 @@ impl TcpAccept for TcpAcceptor {
             match self.0.as_ref().accept() {
                 Ok((socket, _)) => break Ok((socket.peer_addr()?, TcpSocket(Async::new(socket)?))),
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    #[cfg(not(feature = "async-io-mini"))]
-                    use async_io::Timer;
-                    #[cfg(feature = "async-io-mini")]
-                    use async_io_mini::Timer;
-
-                    Timer::after(core::time::Duration::from_millis(20)).await;
+                    async_io_mini::Timer::after(core::time::Duration::from_millis(20)).await;
                 }
                 Err(err) => break Err(err),
             }

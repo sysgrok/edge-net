@@ -130,7 +130,8 @@ embassy-futures = { version = "0.1.2", default-features = false }
 embassy-sync = { version = "0.8", default-features = false }
 embassy-time = { version = "0.5", default-features = false }
 embedded-io-async = { version = "0.7", default-features = false }
-embassy-net = { version = "0.9", default-features = false }
+# embassy-net on xarxa, not released yet.
+embassy-net = { git = "https://github.com/embassy-rs/embassy", rev = "7a3c622616fd2d33cbc8e17520dd759746aebd47", default-features = false }
 heapless = { version = "0.9", default-features = false }
 domain = { version = "0.12.1", default-features = false, features = ["heapless"] }
 rand_core = { version = "0.10", default-features = false }
@@ -154,3 +155,9 @@ edge-nal-std = { version = "0.7", path = "edge-nal-std", default-features = fals
 edge-nal-embassy = { version = "0.9.1", path = "edge-nal-embassy", default-features = false }
 edge-nal-tls = { version = "0.4", path = "edge-nal-tls", default-features = false }
 edge-nal-openthread = { version = "0.4", path = "edge-nal-openthread", default-features = false }
+
+# embassy-net takes these from its own repository, so the crates.io copies must be the same.
+[patch.crates-io]
+embassy-time = { git = "https://github.com/embassy-rs/embassy", rev = "7a3c622616fd2d33cbc8e17520dd759746aebd47" }
+embassy-time-driver = { git = "https://github.com/embassy-rs/embassy", rev = "7a3c622616fd2d33cbc8e17520dd759746aebd47" }
+embassy-time-queue-utils = { git = "https://github.com/embassy-rs/embassy", rev = "7a3c622616fd2d33cbc8e17520dd759746aebd47" }

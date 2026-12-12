@@ -1,213 +1,170 @@
 use core::fmt::Display;
-use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use core::ptr::NonNull;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use edge_nal::{
     MulticastV4, MulticastV6, Readable, UdpBind, UdpReceive, UdpSend, UdpSplit, UdpSplitMulticast,
 };
 
-use embassy_net::udp::{BindError, PacketMetadata, RecvError, SendError};
+use embassy_net::error::Full;
+use embassy_net::iface::IfaceHandle;
+#[cfg(feature = "multicast")]
+use embassy_net::iface::{Iface, MulticastError};
+use embassy_net::udp::{BindError, RecvError, SendError};
 use embassy_net::Stack;
 
 use embedded_io_async::{ErrorKind, ErrorType};
 
-use crate::sealed::SealedDynPool;
-use crate::{to_emb_bind_socket, to_emb_socket, to_net_socket, DynPool, Pool};
+#[cfg(feature = "multicast")]
+use crate::to_emb_addr;
+use crate::{to_emb_bind_socket, to_emb_socket};
 
 /// A type that implements the `UdpBind` factory trait from `edge-nal`.
-/// Uses the provided Embassy networking stack and UDP buffers pool to create UDP sockets.
+/// The packet buffers come from the pool of the provided Embassy networking stack.
 ///
 /// The type is `Copy` and `Clone`, so it can be easily passed around.
 #[derive(Copy, Clone)]
 pub struct Udp<'d> {
     /// The Embassy networking stack to use for creating UDP sockets.
     stack: Stack<'d>,
-    /// The pool of UDP socket buffers to use for creating UDP sockets.
-    buffers: &'d dyn DynPool<UdpSocketBuffers>,
+    /// The interface the sockets are bound to, or `None` for all of them.
+    iface: Option<IfaceHandle>,
 }
 
 impl<'d> Udp<'d> {
-    /// Create a new `Udp` instance for the provided Embassy networking stack using the provided UDP buffers.
-    ///
-    /// # Arguments
-    /// - `stack`: The Embassy networking stack to use for creating UDP sockets.
-    /// - `buffers`: A pool of UDP socket buffers to use for creating UDP sockets.
-    ///   NOTE: Ensure that the number of buffers in the pool is not greater than the number of sockets
-    ///   supported by the provided [embassy_net::Stack], or else [smoltcp::iface::SocketSet] will panic with
-    ///   `adding a socket to a full SocketSet`.
-    pub fn new(stack: Stack<'d>, buffers: &'d dyn DynPool<UdpSocketBuffers>) -> Self {
-        Self { stack, buffers }
+    /// Create a new `Udp` instance for the provided Embassy networking stack.
+    pub fn new(stack: Stack<'d>) -> Self {
+        Self { stack, iface: None }
+    }
+
+    /// Bind every socket that this instance creates to one interface of the stack.
+    pub fn bound_to(self, iface: IfaceHandle) -> Self {
+        Self {
+            iface: Some(iface),
+            ..self
+        }
     }
 }
 
-impl UdpBind for Udp<'_> {
+impl<'d> UdpBind for Udp<'d> {
     type Error = UdpError;
 
     type Socket<'a>
-        = UdpSocket<'a>
+        = UdpSocket<'d>
     where
         Self: 'a;
 
     async fn bind(&self, local: SocketAddr) -> Result<Self::Socket<'_>, Self::Error> {
-        let mut socket = UdpSocket::new(self.stack, self.buffers)?;
+        let local = to_emb_bind_socket(local).ok_or(UdpError::UnsupportedProto)?;
 
-        socket
-            .socket
-            .bind(to_emb_bind_socket(local).ok_or(UdpError::UnsupportedProto)?)?;
+        let mut socket = embassy_net::udp::UdpSocket::new(self.stack)?;
+        socket.bind_to_iface(self.iface)?;
+        // Port 0 accepts every remote.
+        socket.bind(local, 0)?;
 
-        Ok(socket)
+        Ok(UdpSocket {
+            #[cfg(feature = "multicast")]
+            udp: *self,
+            socket,
+        })
     }
 }
 
-/// A UDP socket.
-/// Implements the `UdpReceive` `UdpSend` and `UdpSplit` traits from `edge-nal`.
+/// A type that represents a UDP socket.
+/// Implements the `UdpReceive` and `UdpSend` traits from `edge-nal`, as well as the
+/// `UdpSplit` and `UdpSplitMulticast` factory traits.
 pub struct UdpSocket<'d> {
-    /// The Embassy networking stack.
-    #[allow(unused)]
-    stack: embassy_net::Stack<'d>,
+    /// The factory that created the socket, which knows the interface to join groups on.
+    #[cfg(feature = "multicast")]
+    udp: Udp<'d>,
     /// The underlying Embassy UDP socket.
     socket: embassy_net::udp::UdpSocket<'d>,
-    /// The pool of UDP socket buffers.
-    stack_buffers: &'d dyn DynPool<UdpSocketBuffers>,
-    /// The token used to identify the socket buffers in the pool.
-    buffer_token: NonNull<u8>,
 }
 
 impl<'d> UdpSocket<'d> {
-    fn new(
-        stack: Stack<'d>,
-        stack_buffers: &'d dyn DynPool<UdpSocketBuffers>,
-    ) -> Result<Self, UdpError> {
-        let socket_buffers = stack_buffers.alloc().ok_or(UdpError::NoBuffers)?;
+    /// A datagram longer than `buffer` is dropped with `UdpError::Truncated`.
+    async fn receive_into(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), UdpError> {
+        let (packet, meta) = self.socket.recv().await?;
+        let buffer = buffer.get_mut(..packet.len()).ok_or(UdpError::Truncated)?;
+        buffer.copy_from_slice(&packet);
 
-        // SAFETY: The buffers are exclusively owned by this socket until `free` is called from
-        // `Drop`, and the slices are built from the raw pointers (rather than from `&mut`
-        // references to their first element) so that they cover the whole buffers.
-        Ok(Self {
-            stack,
-            socket: embassy_net::udp::UdpSocket::new(
-                stack,
-                unsafe {
-                    core::slice::from_raw_parts_mut(
-                        socket_buffers.md_rx_buf.as_ptr(),
-                        socket_buffers.md_buf_len,
-                    )
-                },
-                unsafe {
-                    core::slice::from_raw_parts_mut(
-                        socket_buffers.rx_buf.as_ptr(),
-                        socket_buffers.rx_buf_len,
-                    )
-                },
-                unsafe {
-                    core::slice::from_raw_parts_mut(
-                        socket_buffers.md_tx_buf.as_ptr(),
-                        socket_buffers.md_buf_len,
-                    )
-                },
-                unsafe {
-                    core::slice::from_raw_parts_mut(
-                        socket_buffers.tx_buf.as_ptr(),
-                        socket_buffers.tx_buf_len,
-                    )
-                },
-            ),
-            stack_buffers,
-            buffer_token: socket_buffers.token,
-        })
+        Ok((packet.len(), meta.remote_addr.into()))
     }
 
-    async fn join_v4(
-        &self,
-        #[allow(unused)] multicast_addr: Ipv4Addr,
-        _interface: Ipv4Addr,
-    ) -> Result<(), UdpError> {
-        #[cfg(feature = "multicast")]
-        {
-            self.stack.join_multicast_group(
-                crate::to_emb_addr(core::net::IpAddr::V4(multicast_addr))
-                    .ok_or(UdpError::UnsupportedProto)?,
-            )?;
-        }
-
-        #[cfg(not(feature = "multicast"))]
-        {
-            Err(UdpError::UnsupportedProto)?;
-        }
+    async fn send_to(&self, remote: SocketAddr, data: &[u8]) -> Result<(), UdpError> {
+        let remote = to_emb_socket(remote).ok_or(UdpError::UnsupportedProto)?;
+        self.socket.send_slice(data, remote).await?;
 
         Ok(())
     }
 
-    async fn leave_v4(
-        &self,
-        #[allow(unused)] multicast_addr: Ipv4Addr,
-        _interface: Ipv4Addr,
-    ) -> Result<(), UdpError> {
-        #[cfg(feature = "multicast")]
-        {
-            self.stack.leave_multicast_group(
-                crate::to_emb_addr(core::net::IpAddr::V4(multicast_addr))
-                    .ok_or(UdpError::UnsupportedProto)?,
-            )?;
+    #[cfg(feature = "multicast")]
+    /// The interface that multicast groups are joined on: the socket's own, else the one
+    /// with the `local` address, else the only interface of the stack.
+    fn multicast_iface(&self, local: Option<IpAddr>) -> Result<Iface<'d>, UdpError> {
+        let stack = self.udp.stack;
+
+        if let Some(handle) = self.udp.iface {
+            // The interface can have been removed since.
+            return stack
+                .ifaces()
+                .find(|iface| iface.handle() == handle)
+                .ok_or(UdpError::NoInterface);
         }
 
-        #[cfg(not(feature = "multicast"))]
-        {
-            Err(UdpError::UnsupportedProto)?;
+        if let Some(local) = local {
+            let local = to_emb_addr(local).ok_or(UdpError::UnsupportedProto)?;
+
+            return stack
+                .ifaces()
+                .find(|iface| iface.has_ip_addr(local))
+                .ok_or(UdpError::NoInterface);
         }
+
+        let mut ifaces = stack.ifaces();
+        match (ifaces.next(), ifaces.next()) {
+            (Some(iface), None) => Ok(iface),
+            _ => Err(UdpError::NoInterface),
+        }
+    }
+
+    #[cfg(feature = "multicast")]
+    fn join(&self, group: IpAddr, local: Option<IpAddr>) -> Result<(), UdpError> {
+        let group = to_emb_addr(group).ok_or(UdpError::UnsupportedProto)?;
+        self.multicast_iface(local)?.join_multicast_group(group)?;
 
         Ok(())
     }
 
-    async fn join_v6(
-        &self,
-        #[allow(unused)] multicast_addr: Ipv6Addr,
-        _interface: u32,
-    ) -> Result<(), UdpError> {
-        #[cfg(feature = "multicast")]
-        {
-            self.stack.join_multicast_group(
-                crate::to_emb_addr(core::net::IpAddr::V6(multicast_addr))
-                    .ok_or(UdpError::UnsupportedProto)?,
-            )?;
-        }
-
-        #[cfg(not(feature = "multicast"))]
-        {
-            Err(UdpError::UnsupportedProto)?;
-        }
+    #[cfg(feature = "multicast")]
+    fn leave(&self, group: IpAddr, local: Option<IpAddr>) -> Result<(), UdpError> {
+        let group = to_emb_addr(group).ok_or(UdpError::UnsupportedProto)?;
+        self.multicast_iface(local)?.leave_multicast_group(group)?;
 
         Ok(())
     }
 
-    async fn leave_v6(
-        &self,
-        #[allow(unused)] multicast_addr: Ipv6Addr,
-        _interface: u32,
-    ) -> Result<(), UdpError> {
-        #[cfg(feature = "multicast")]
-        {
-            self.stack.leave_multicast_group(
-                crate::to_emb_addr(core::net::IpAddr::V6(multicast_addr))
-                    .ok_or(UdpError::UnsupportedProto)?,
-            )?;
-        }
+    #[cfg(not(feature = "multicast"))]
+    fn join(&self, _group: IpAddr, _local: Option<IpAddr>) -> Result<(), UdpError> {
+        Err(UdpError::UnsupportedProto)
+    }
 
-        #[cfg(not(feature = "multicast"))]
-        {
-            Err(UdpError::UnsupportedProto)?;
-        }
-
-        Ok(())
+    #[cfg(not(feature = "multicast"))]
+    fn leave(&self, _group: IpAddr, _local: Option<IpAddr>) -> Result<(), UdpError> {
+        Err(UdpError::UnsupportedProto)
     }
 }
 
-impl Drop for UdpSocket<'_> {
-    fn drop(&mut self) {
-        self.socket.close();
-        unsafe {
-            self.stack_buffers.free(self.buffer_token);
-        }
+/// The IPv4 address that names an interface, or `None` for any interface.
+fn v4_interface(interface: Ipv4Addr) -> Option<IpAddr> {
+    (!interface.is_unspecified()).then_some(IpAddr::V4(interface))
+}
+
+/// Only interface index 0, any interface, is supported: the stack does not number its
+/// interfaces.
+fn v6_interface(interface: u32) -> Result<Option<IpAddr>, UdpError> {
+    match interface {
+        0 => Ok(None),
+        _ => Err(UdpError::NoInterface),
     }
 }
 
@@ -217,21 +174,19 @@ impl ErrorType for UdpSocket<'_> {
 
 impl UdpReceive for UdpSocket<'_> {
     async fn receive(&mut self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), Self::Error> {
-        let (len, remote_endpoint) = self.socket.recv_from(buffer).await?;
-
-        Ok((len, to_net_socket(remote_endpoint.endpoint)))
+        self.receive_into(buffer).await
     }
 }
 
 impl UdpSend for UdpSocket<'_> {
     async fn send(&mut self, remote: SocketAddr, data: &[u8]) -> Result<(), Self::Error> {
-        self.socket
-            .send_to(
-                data,
-                to_emb_socket(remote).ok_or(UdpError::UnsupportedProto)?,
-            )
-            .await?;
+        self.send_to(remote, data).await
+    }
+}
 
+impl Readable for UdpSocket<'_> {
+    async fn readable(&mut self) -> Result<(), Self::Error> {
+        self.socket.wait_recv_ready().await;
         Ok(())
     }
 }
@@ -242,22 +197,13 @@ impl ErrorType for &UdpSocket<'_> {
 
 impl UdpReceive for &UdpSocket<'_> {
     async fn receive(&mut self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), Self::Error> {
-        let (len, remote_endpoint) = self.socket.recv_from(buffer).await?;
-
-        Ok((len, to_net_socket(remote_endpoint.endpoint)))
+        self.receive_into(buffer).await
     }
 }
 
 impl UdpSend for &UdpSocket<'_> {
     async fn send(&mut self, remote: SocketAddr, data: &[u8]) -> Result<(), Self::Error> {
-        self.socket
-            .send_to(
-                data,
-                to_emb_socket(remote).ok_or(UdpError::UnsupportedProto)?,
-            )
-            .await?;
-
-        Ok(())
+        self.send_to(remote, data).await
     }
 }
 
@@ -284,7 +230,7 @@ impl UdpSplit for UdpSocket<'_> {
     }
 }
 
-impl<'d> UdpSplitMulticast for UdpSocket<'d> {
+impl UdpSplitMulticast for UdpSocket<'_> {
     type MulticastV4<'a>
         = &'a Self
     where
@@ -313,7 +259,7 @@ impl MulticastV4 for UdpSocket<'_> {
         multicast_addr: Ipv4Addr,
         interface: Ipv4Addr,
     ) -> Result<(), Self::Error> {
-        Self::join_v4(self, multicast_addr, interface).await
+        self.join(IpAddr::V4(multicast_addr), v4_interface(interface))
     }
 
     async fn leave_v4(
@@ -321,7 +267,7 @@ impl MulticastV4 for UdpSocket<'_> {
         multicast_addr: Ipv4Addr,
         interface: Ipv4Addr,
     ) -> Result<(), Self::Error> {
-        Self::leave_v4(self, multicast_addr, interface).await
+        self.leave(IpAddr::V4(multicast_addr), v4_interface(interface))
     }
 }
 
@@ -331,7 +277,7 @@ impl MulticastV4 for &UdpSocket<'_> {
         multicast_addr: Ipv4Addr,
         interface: Ipv4Addr,
     ) -> Result<(), Self::Error> {
-        UdpSocket::join_v4(self, multicast_addr, interface).await
+        self.join(IpAddr::V4(multicast_addr), v4_interface(interface))
     }
 
     async fn leave_v4(
@@ -339,7 +285,7 @@ impl MulticastV4 for &UdpSocket<'_> {
         multicast_addr: Ipv4Addr,
         interface: Ipv4Addr,
     ) -> Result<(), Self::Error> {
-        UdpSocket::leave_v4(self, multicast_addr, interface).await
+        self.leave(IpAddr::V4(multicast_addr), v4_interface(interface))
     }
 }
 
@@ -349,7 +295,7 @@ impl MulticastV6 for UdpSocket<'_> {
         multicast_addr: Ipv6Addr,
         interface: u32,
     ) -> Result<(), Self::Error> {
-        Self::join_v6(self, multicast_addr, interface).await
+        self.join(IpAddr::V6(multicast_addr), v6_interface(interface)?)
     }
 
     async fn leave_v6(
@@ -357,7 +303,7 @@ impl MulticastV6 for UdpSocket<'_> {
         multicast_addr: Ipv6Addr,
         interface: u32,
     ) -> Result<(), Self::Error> {
-        Self::leave_v6(self, multicast_addr, interface).await
+        self.leave(IpAddr::V6(multicast_addr), v6_interface(interface)?)
     }
 }
 
@@ -367,7 +313,7 @@ impl MulticastV6 for &UdpSocket<'_> {
         multicast_addr: Ipv6Addr,
         interface: u32,
     ) -> Result<(), Self::Error> {
-        UdpSocket::join_v6(self, multicast_addr, interface).await
+        self.join(IpAddr::V6(multicast_addr), v6_interface(interface)?)
     }
 
     async fn leave_v6(
@@ -375,34 +321,30 @@ impl MulticastV6 for &UdpSocket<'_> {
         multicast_addr: Ipv6Addr,
         interface: u32,
     ) -> Result<(), Self::Error> {
-        UdpSocket::leave_v6(self, multicast_addr, interface).await
+        self.leave(IpAddr::V6(multicast_addr), v6_interface(interface)?)
     }
 }
 
-impl Readable for UdpSocket<'_> {
-    async fn readable(&mut self) -> Result<(), Self::Error> {
-        self.socket.wait_recv_ready().await;
-        Ok(())
-    }
-}
-
-/// A shared error type that is used by the UDP factory trait implementation as well as the UDP socket
+/// A shared error type that is used by the UDP factory trait implementation as well as the UDP socket.
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum UdpError {
-    /// An error occurred while receiving data.
+    /// An error that occurred while receiving data.
     Recv(RecvError),
-    /// An error occurred while sending data.
+    /// An error that occurred while sending data.
     Send(SendError),
-    /// An error occurred while binding the socket.
+    /// An error that occurred while binding the socket.
     Bind(BindError),
-    /// The table of joined multicast groups is already full.
-    MulticastGroupTableFull,
-    /// Cannot join/leave the given multicast group.
-    MulticastUnaddressable,
-    /// No more UDP socket buffers are available.
-    NoBuffers,
-    /// The provided protocol is not supported.
+    /// An error that occurred while joining or leaving a multicast group.
+    #[cfg(feature = "multicast")]
+    Multicast(MulticastError),
+    /// The stack has no room for another UDP socket.
+    NoSockets,
+    /// No single interface of the stack matches the one asked for.
+    NoInterface,
+    /// The received datagram did not fit the buffer.
+    Truncated,
+    /// The provided socket address uses an unsupported protocol.
     UnsupportedProto,
 }
 
@@ -424,228 +366,103 @@ impl From<BindError> for UdpError {
     }
 }
 
+#[cfg(feature = "multicast")]
+impl From<MulticastError> for UdpError {
+    fn from(e: MulticastError) -> Self {
+        UdpError::Multicast(e)
+    }
+}
+
+impl From<Full> for UdpError {
+    fn from(_: Full) -> Self {
+        UdpError::NoSockets
+    }
+}
+
 impl Display for UdpError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             UdpError::Recv(e) => write!(f, "UDP receive error: {:?}", e),
             UdpError::Send(e) => write!(f, "UDP send error: {:?}", e),
             UdpError::Bind(e) => write!(f, "UDP bind error: {:?}", e),
-            UdpError::MulticastGroupTableFull => {
-                write!(f, "UDP multicast group table is full")
-            }
-            UdpError::MulticastUnaddressable => {
-                write!(f, "UDP multicast address is unaddressable")
-            }
-            UdpError::NoBuffers => write!(f, "No UDP socket buffers available"),
-            UdpError::UnsupportedProto => write!(f, "Unsupported protocol"),
+            #[cfg(feature = "multicast")]
+            UdpError::Multicast(e) => write!(f, "UDP multicast error: {:?}", e),
+            UdpError::NoSockets => write!(f, "UDP no sockets available"),
+            UdpError::NoInterface => write!(f, "UDP no matching interface"),
+            UdpError::Truncated => write!(f, "UDP datagram truncated"),
+            UdpError::UnsupportedProto => write!(f, "UDP unsupported protocol"),
         }
     }
 }
 
 impl core::error::Error for UdpError {}
 
-#[cfg(all(
-    feature = "multicast",
-    any(feature = "proto-ipv4", feature = "proto-ipv6")
-))]
-impl From<embassy_net::MulticastError> for UdpError {
-    fn from(e: embassy_net::MulticastError) -> Self {
-        match e {
-            embassy_net::MulticastError::GroupTableFull => UdpError::MulticastGroupTableFull,
-            embassy_net::MulticastError::Unaddressable => UdpError::MulticastUnaddressable,
-        }
-    }
-}
-
 impl embedded_io_async::Error for UdpError {
     fn kind(&self) -> ErrorKind {
         match self {
-            UdpError::Recv(_) => ErrorKind::Other,
-            UdpError::Send(_) => ErrorKind::Other,
-            UdpError::Bind(_) => ErrorKind::Other,
-            UdpError::MulticastGroupTableFull => ErrorKind::Other,
-            UdpError::MulticastUnaddressable => ErrorKind::Other,
-            UdpError::NoBuffers => ErrorKind::OutOfMemory,
+            UdpError::Recv(_)
+            | UdpError::Send(_)
+            | UdpError::Bind(_)
+            | UdpError::NoInterface
+            | UdpError::Truncated => ErrorKind::Other,
+            #[cfg(feature = "multicast")]
+            UdpError::Multicast(_) => ErrorKind::Other,
+            UdpError::NoSockets => ErrorKind::OutOfMemory,
             UdpError::UnsupportedProto => ErrorKind::InvalidInput,
         }
     }
 }
 
-/// A type that holds the UDP socket buffers.
-#[derive(Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub struct UdpSocketBuffers {
-    /// A token used to identify the buffer in the pool.
-    token: NonNull<u8>,
-    /// The metadata buffer for receiving packets.
-    md_rx_buf: NonNull<PacketMetadata>,
-    /// The buffer for receiving packets.
-    rx_buf: NonNull<u8>,
-    /// The metadata buffer for transmitting packets.
-    md_tx_buf: NonNull<PacketMetadata>,
-    /// The buffer for transmitting packets.
-    tx_buf: NonNull<u8>,
-    /// The length of a metadata buffer.
-    md_buf_len: usize,
-    /// The length of the receive buffer.
-    rx_buf_len: usize,
-    /// The length of the transmit buffer.
-    tx_buf_len: usize,
-}
-
-/// A type alias for a pool of UDP socket buffers.
-pub type UdpBuffers<
-    const N: usize,
-    const TX_SZ: usize = 1472,
-    const RX_SZ: usize = 1472,
-    const M: usize = 2,
-> = Pool<
-    (
-        [u8; TX_SZ],
-        [u8; RX_SZ],
-        [PacketMetadata; M],
-        [PacketMetadata; M],
-    ),
-    N,
->;
-
-impl<const N: usize, const TX_SZ: usize, const RX_SZ: usize, const M: usize>
-    SealedDynPool<UdpSocketBuffers> for UdpBuffers<N, TX_SZ, RX_SZ, M>
-{
-    fn alloc(&self) -> Option<UdpSocketBuffers> {
-        let socket_buffers = Pool::alloc(self)?;
-
-        // The buffers are addressed via raw pointers projected from the pool slot rather than via
-        // references to the slot as a whole: a reference to the whole slot would alias - and under
-        // the aliasing rules invalidate - the other buffers handed out from the same slot.
-        //
-        // SAFETY: `socket_buffers` points to a live slot of the pool.
-        let (tx_buf, rx_buf, md_tx_buf, md_rx_buf) = unsafe {
-            let slot = socket_buffers.as_ptr();
-
-            (
-                core::ptr::addr_of_mut!((*slot).0) as *mut u8,
-                core::ptr::addr_of_mut!((*slot).1) as *mut u8,
-                core::ptr::addr_of_mut!((*slot).2) as *mut PacketMetadata,
-                core::ptr::addr_of_mut!((*slot).3) as *mut PacketMetadata,
-            )
-        };
-
-        Some(UdpSocketBuffers {
-            token: socket_buffers.cast::<u8>(),
-            md_rx_buf: unwrap!(NonNull::new(md_rx_buf)),
-            rx_buf: unwrap!(NonNull::new(rx_buf)),
-            md_tx_buf: unwrap!(NonNull::new(md_tx_buf)),
-            tx_buf: unwrap!(NonNull::new(tx_buf)),
-            md_buf_len: M,
-            rx_buf_len: RX_SZ,
-            tx_buf_len: TX_SZ,
-        })
-    }
-
-    unsafe fn free(&self, buffer_token: NonNull<u8>) {
-        unsafe {
-            Pool::free(
-                self,
-                buffer_token.cast::<(
-                    [u8; TX_SZ],
-                    [u8; RX_SZ],
-                    [PacketMetadata; M],
-                    [PacketMetadata; M],
-                )>(),
-            );
-        }
-    }
-}
-
-impl<const N: usize, const TX_SZ: usize, const RX_SZ: usize, const M: usize>
-    DynPool<UdpSocketBuffers> for UdpBuffers<N, TX_SZ, RX_SZ, M>
-{
-}
-
 #[cfg(test)]
 mod test {
-    use embassy_net::udp::PacketMetadata;
-    use embassy_net::StackResources;
-
-    use crate::sealed::SealedDynPool;
-
-    use super::{UdpBuffers, UdpSocket};
-
+    /// A datagram sent from one stack arrives at the other, with the sender's address, and
+    /// a datagram longer than the receive buffer is reported as truncated.
+    #[cfg(all(feature = "medium-ethernet", feature = "proto-ipv4"))]
     #[test]
-    fn buffers_alloc_free() {
-        let pool = UdpBuffers::<2, 8, 4, 2>::new();
+    fn a_datagram_crosses_between_two_stacks() {
+        use core::net::SocketAddr;
 
-        let a = SealedDynPool::alloc(&pool).unwrap();
-        let b = SealedDynPool::alloc(&pool).unwrap();
-        assert!(SealedDynPool::alloc(&pool).is_none());
+        use edge_nal::{UdpBind as _, UdpReceive as _, UdpSend as _};
 
-        assert_eq!(a.tx_buf_len, 8);
-        assert_eq!(a.rx_buf_len, 4);
-        assert_eq!(a.md_buf_len, 2);
+        use embassy_futures::block_on;
+        use embassy_futures::select::{select3, Either3};
 
-        // SAFETY: the pointers come from live allocations of the pool, with the given lengths
-        unsafe {
-            let a_tx = core::slice::from_raw_parts_mut(a.tx_buf.as_ptr(), a.tx_buf_len);
-            let a_rx = core::slice::from_raw_parts_mut(a.rx_buf.as_ptr(), a.rx_buf_len);
-            let a_md_tx = core::slice::from_raw_parts_mut(a.md_tx_buf.as_ptr(), a.md_buf_len);
-            let a_md_rx = core::slice::from_raw_parts_mut(a.md_rx_buf.as_ptr(), a.md_buf_len);
-            let b_tx = core::slice::from_raw_parts_mut(b.tx_buf.as_ptr(), b.tx_buf_len);
-            let b_rx = core::slice::from_raw_parts_mut(b.rx_buf.as_ptr(), b.rx_buf_len);
-            let b_md_tx = core::slice::from_raw_parts_mut(b.md_tx_buf.as_ptr(), b.md_buf_len);
-            let b_md_rx = core::slice::from_raw_parts_mut(b.md_rx_buf.as_ptr(), b.md_buf_len);
+        use embassy_net::StackStorage;
 
-            // All eight buffers are live at the same time and must not overlap
-            a_tx.fill(1);
-            a_rx.fill(2);
-            a_md_tx.fill(PacketMetadata::EMPTY);
-            a_md_rx.fill(PacketMetadata::EMPTY);
-            b_tx.fill(3);
-            b_rx.fill(4);
-            b_md_tx.fill(PacketMetadata::EMPTY);
-            b_md_rx.fill(PacketMetadata::EMPTY);
-            assert!(a_tx.iter().all(|v| *v == 1));
-            assert!(a_rx.iter().all(|v| *v == 2));
-            assert!(b_tx.iter().all(|v| *v == 3));
-            assert!(b_rx.iter().all(|v| *v == 4));
-            assert_eq!(
-                a_md_tx.len() + a_md_rx.len() + b_md_tx.len() + b_md_rx.len(),
-                8
-            );
+        use super::Udp;
 
-            SealedDynPool::free(&pool, a.token);
-        }
+        let (mut a_driver, mut b_driver) = crate::test::pipe();
 
-        // A freed slot is handed out again
-        let c = SealedDynPool::alloc(&pool).unwrap();
-        assert_eq!(c.token, a.token);
-        assert!(SealedDynPool::alloc(&pool).is_none());
+        let mut a_storage = StackStorage::new();
+        let (a_stack, mut a_runner) = crate::test::stack_on(&mut a_storage, &mut a_driver, 1);
 
-        // SAFETY: `b` and `c` are live allocations of the pool
-        unsafe {
-            SealedDynPool::free(&pool, b.token);
-            SealedDynPool::free(&pool, c.token);
-        }
+        let mut b_storage = StackStorage::new();
+        let (b_stack, mut b_runner) = crate::test::stack_on(&mut b_storage, &mut b_driver, 2);
 
-        assert!(SealedDynPool::alloc(&pool).is_some());
-    }
+        let a_addr = SocketAddr::from(([10, 0, 0, 1], 1000));
+        let b_addr = SocketAddr::from(([10, 0, 0, 2], 2000));
 
-    #[test]
-    fn socket_new_and_drop() {
-        let mut resources = StackResources::<2>::new();
-        let (stack, _runner) = crate::test::stack(&mut resources);
+        let scenario = async {
+            let mut a = Udp::new(a_stack).bind(a_addr).await.unwrap();
+            let mut b = Udp::new(b_stack).bind(b_addr).await.unwrap();
 
-        let pool = UdpBuffers::<1, 16, 16, 2>::new();
+            a.send(b_addr, b"hello").await.unwrap();
 
-        let Ok(socket) = UdpSocket::new(stack, &pool) else {
-            panic!("socket creation failed");
+            let mut buffer = [0; 8];
+            let (len, remote) = b.receive(&mut buffer).await.unwrap();
+
+            assert_eq!((len, remote), (5, a_addr));
+            assert_eq!(&buffer[..len], b"hello");
+
+            a.send(b_addr, b"hello").await.unwrap();
+
+            let mut short = [0; 4];
+            assert_eq!(b.receive(&mut short).await, Err(super::UdpError::Truncated));
         };
 
-        // The only slot of the pool is taken by the socket
-        assert!(UdpSocket::new(stack, &pool).is_err());
-
-        // Dropping the socket returns its buffers to the pool
-        drop(socket);
-        assert!(UdpSocket::new(stack, &pool).is_ok());
+        match block_on(select3(a_runner.run(), b_runner.run(), scenario)) {
+            Either3::Third(()) => (),
+            _ => unreachable!(),
+        }
     }
 }

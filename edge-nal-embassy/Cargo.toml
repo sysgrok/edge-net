@@ -2,7 +2,7 @@
 name = "edge-nal-embassy"
 version = "0.9.1"
 edition = "2021"
-rust-version = "1.91"
+rust-version = "1.100"
 description = "An implementation of edge-nal based on `embassy-net`"
 repository = "https://github.com/sysgrok/edge-net"
 readme = "README.md"
@@ -18,17 +18,17 @@ categories = [
 default = ["all"]
 all = ["proto-ipv4", "proto-ipv6", "medium-ethernet", "medium-ip", "dns", "udp", "tcp", "multicast", "icmp", "dhcpv4", "dhcpv4-hostname"]
 defmt = ["dep:defmt", "embassy-net/defmt"]
-proto-ipv4 = ["embassy-net/proto-ipv4"]
-proto-ipv6 = ["embassy-net/proto-ipv6"]
+proto-ipv4 = ["embassy-net/ipv4"]
+proto-ipv6 = ["embassy-net/ipv6"]
 medium-ethernet = ["embassy-net/medium-ethernet"]
 medium-ip = ["embassy-net/medium-ip"]
 dns = ["embassy-net/dns"]
-udp = ["embassy-net/udp"]
-tcp = ["embassy-net/tcp"]
-icmp = ["embassy-net/icmp"]
+udp = ["embassy-net/udp", "embassy-net/iface-bind"]
+tcp = ["embassy-net/tcp", "embassy-net/tcp-listener", "embassy-net/iface-bind"]
+icmp = ["embassy-net/icmp-ping-reply"]
 multicast = ["embassy-net/multicast"]
 dhcpv4 = ["embassy-net/dhcpv4"]
-dhcpv4-hostname = ["embassy-net/dhcpv4-hostname"]
+dhcpv4-hostname = ["embassy-net/hostname"]
 slaac = ["proto-ipv6", "embassy-net/slaac"]
 
 [dependencies]
@@ -39,7 +39,10 @@ edge-nal = { workspace = true }
 embassy-net = { workspace = true }
 embassy-futures = { workspace = true }
 embassy-time = { workspace = true }
+embassy-sync = { workspace = true }
 
 [dev-dependencies]
 # The socket tests construct an `embassy-net` stack, which needs a time driver
 embassy-time = { workspace = true, features = ["std", "generic-queue-64"] }
+# embassy-net's wakers take a critical section
+critical-section = { version = "1", features = ["std"] }

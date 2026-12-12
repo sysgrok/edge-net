@@ -53,7 +53,7 @@ jobs:
         run: cargo test -p edge-nal-tls --features dtls
 
   embassy:
-    name: Embassy / Requires Rust 1.91
+    name: Embassy / Requires Rust 1.100
     runs-on: ubuntu-latest
 
     steps:
@@ -62,7 +62,7 @@ jobs:
       - name: Setup | Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.91
+          toolchain: "1.100"
           components: rustfmt, clippy, rust-src
       - name: Build | Clippy
         run: cargo clippy --features std,edge-nal-embassy/all --examples --no-deps -- -Dwarnings

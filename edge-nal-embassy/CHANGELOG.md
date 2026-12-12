@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+* Breaking: update to `embassy-net` on `xarxa` (git, not released yet); needs Rust 1.100
+* Breaking: `Udp::new` takes only the stack, and `UdpBuffers` is gone: the UDP packets come from the stack's packet pool
+* New `Tcp::bound_to` and `Udp::bound_to`, which bind the sockets to one interface of the stack
+* `TcpAccept::accept` takes the connection attempts from a `TcpListener`, so a SYN waits until `accept` takes it
+* Multicast groups are joined on the socket's interface, or on the one with the given IPv4 address, or on the only interface of the stack
+* A received datagram longer than the buffer is reported with `UdpError::Truncated`
+
 ## [0.9.1] - 2026-11-28
 * Fix: `TcpBuffers` and `UdpBuffers` handed out the buffers of a pool slot via references to the whole slot, aliasing each other - undefined behavior flagged by Miri; the buffers are now addressed via raw pointers projected from the slot
 * Unit tests for the socket buffers pool, runnable under Miri (`cargo miri test -p edge-nal-embassy --all-features`); CI runs them under Miri

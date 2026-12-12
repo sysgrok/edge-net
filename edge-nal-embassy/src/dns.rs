@@ -3,7 +3,8 @@ use core::net::IpAddr;
 
 use edge_nal::AddrType;
 
-use embassy_net::dns::{DnsQueryType, Error};
+use embassy_net::dns::Error;
+use embassy_net::wire::DnsType;
 use embassy_net::Stack;
 
 use embedded_io_async::ErrorKind;
@@ -35,8 +36,8 @@ impl edge_nal::Dns for Dns<'_> {
         addr_type: AddrType,
     ) -> Result<IpAddr, Self::Error> {
         let qtype = match addr_type {
-            AddrType::IPv6 => DnsQueryType::Aaaa,
-            _ => DnsQueryType::A,
+            AddrType::IPv6 => DnsType::Aaaa,
+            _ => DnsType::A,
         };
         let addrs = self.stack.dns_query(host, qtype).await?;
         if let Some(first) = addrs.first() {

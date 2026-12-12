@@ -5,11 +5,17 @@ use core::pin::pin;
 use core::ptr::NonNull;
 use core::task::Poll;
 
+use maitake_sync::Mutex;
+
 use edge_nal::{Close, Readable, TcpBind, TcpConnect, TcpShutdown, TcpSplit};
 
 use embassy_futures::join::join;
 
-use embassy_net::tcp::{AcceptError, ConnectError, Error, State, TcpReader, TcpWriter};
+use embassy_net::error::Full;
+use embassy_net::iface::IfaceHandle;
+use embassy_net::tcp::{
+    AcceptError, ConnectError, Error, ListenError, TcpListener, TcpReader, TcpWriter,
+};
 use embassy_net::Stack;
 
 use embassy_time::Duration;
@@ -17,12 +23,12 @@ use embassy_time::Duration;
 use embedded_io_async::{ErrorKind, ErrorType, Read, Write};
 
 use crate::sealed::SealedDynPool;
-use crate::{to_emb_bind_socket, to_emb_socket, to_net_socket, DynPool, Pool};
+use crate::{to_emb_bind_socket, to_emb_socket, DynPool, Pool};
 
 /// How long a peer may stay silent while a connection that `accept` waits for is set up.
 ///
-/// smoltcp retransmits without a limit, so without a timeout, a peer that goes quiet
-/// during the handshake would hold the listening socket for good.
+/// The stack retransmits without a limit, so without a timeout, a peer that goes quiet
+/// during the handshake would hold the socket for good.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A type that implements the `TcpConnect` and `TcpBind` factory traits from `edge-nal`
@@ -33,34 +39,41 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Tcp<'d> {
     /// The Embassy networking stack to use for creating TCP sockets.
     stack: Stack<'d>,
+    /// The interface the sockets and listeners are bound to, or `None` for all.
+    iface: Option<IfaceHandle>,
     /// The pool of TCP socket buffers to use for creating TCP sockets.
     buffers: &'d dyn DynPool<TcpSocketBuffers>,
 }
 
 impl<'d> Tcp<'d> {
     /// Create a new `Tcp` instance for the provided Embassy networking stack, using the provided TCP buffers.
-    ///
-    /// # Arguments
-    /// - `stack`: The Embassy networking stack to use for creating TCP sockets.
-    /// - `buffers`: A reference to a pool of TCP socket buffers.
-    ///   NOTE: Ensure that the number of buffers in the pool is not greater than the number of sockets
-    ///   supported by the provided [embassy_net::Stack], or else [smoltcp::iface::SocketSet] will panic with
-    ///   `adding a socket to a full SocketSet`.
     pub fn new(stack: Stack<'d>, buffers: &'d dyn DynPool<TcpSocketBuffers>) -> Self {
-        Self { stack, buffers }
+        Self {
+            stack,
+            iface: None,
+            buffers,
+        }
+    }
+
+    /// Bind every socket and listener this instance creates to one interface.
+    pub fn bound_to(self, iface: IfaceHandle) -> Self {
+        Self {
+            iface: Some(iface),
+            ..self
+        }
     }
 }
 
-impl TcpConnect for Tcp<'_> {
+impl<'d> TcpConnect for Tcp<'d> {
     type Error = TcpError;
 
     type Socket<'a>
-        = TcpSocket<'a>
+        = TcpSocket<'d>
     where
         Self: 'a;
 
     async fn connect(&self, remote: SocketAddr) -> Result<Self::Socket<'_>, Self::Error> {
-        let mut socket = TcpSocket::new(self.stack, self.buffers)?;
+        let mut socket = TcpSocket::new(*self)?;
 
         socket
             .socket
@@ -71,61 +84,67 @@ impl TcpConnect for Tcp<'_> {
     }
 }
 
-impl TcpBind for Tcp<'_> {
+impl<'d> TcpBind for Tcp<'d> {
     type Error = TcpError;
 
     type Accept<'a>
-        = TcpAccept<'a>
+        = TcpAccept<'d>
     where
         Self: 'a;
 
     async fn bind(&self, local: SocketAddr) -> Result<Self::Accept<'_>, Self::Error> {
+        let mut listener = TcpListener::new(self.stack)?;
+        listener.bind_to_iface(self.iface)?;
+        listener.listen(to_emb_bind_socket(local).ok_or(TcpError::UnsupportedProto)?)?;
+
         Ok(TcpAccept {
-            stack: *self,
-            local,
+            tcp: *self,
+            listener: Mutex::new(listener),
         })
     }
 }
 
 /// A type that represents an acceptor for incoming TCP client connections.
 /// Implements the `TcpAccept` factory trait from `edge-nal`
-///
-/// The type is `Copy` and `Clone`, so it can be easily passed around.
-#[derive(Copy, Clone)]
 pub struct TcpAccept<'d> {
-    stack: Tcp<'d>,
-    local: SocketAddr,
+    tcp: Tcp<'d>,
+    /// The listener keeps one waker, so one task at a time waits on it. The other tasks in
+    /// `accept` wait for the lock, in the order they came.
+    listener: Mutex<TcpListener<'d>>,
 }
 
-impl edge_nal::TcpAccept for TcpAccept<'_> {
+impl<'d> edge_nal::TcpAccept for TcpAccept<'d> {
     type Error = TcpError;
 
     type Socket<'a>
-        = TcpSocket<'a>
+        = TcpSocket<'d>
     where
         Self: 'a;
 
     async fn accept(&self) -> Result<(SocketAddr, Self::Socket<'_>), Self::Error> {
-        let local = to_emb_bind_socket(self.local).ok_or(TcpError::UnsupportedProto)?;
-
-        let mut socket = TcpSocket::new(self.stack.stack, self.stack.buffers)?;
-        socket.socket.set_timeout(Some(HANDSHAKE_TIMEOUT));
-
         loop {
-            socket.socket.accept(local).await?;
+            // A socket whose handshake failed can stay open until its RST is sent, so each
+            // attempt gets a new socket.
+            let mut socket = TcpSocket::new(self.tcp)?;
+            socket.socket.set_timeout(Some(HANDSHAKE_TIMEOUT));
 
-            // The connection can be gone by now: reset by the peer, timed out in the
-            // handshake, or closed as the interface lost its address. Then the socket
-            // listens for the next one
-            match (socket.socket.state(), socket.socket.remote_endpoint()) {
-                (State::Closed, _) | (_, None) => {
-                    debug!("A connection closed before it was accepted, listening again");
-                }
-                (_, Some(remote)) => {
-                    socket.socket.set_timeout(None);
+            let token = self.listener.lock().await.accept().await?;
 
-                    return Ok((to_net_socket(remote), socket));
+            // The peer can reset the connection, or go silent, during the handshake. Then
+            // the next attempt is accepted.
+            match socket.socket.accept(token).await {
+                Ok(()) => {}
+                Err(AcceptError::ConnectionReset) => {
+                    debug!("A connection closed before it was accepted, accepting the next one");
+                    continue;
                 }
+                Err(e) => return Err(e.into()),
+            }
+
+            if let Some(remote) = socket.socket.remote_addr() {
+                socket.socket.set_timeout(None);
+
+                return Ok((remote.into(), socket));
             }
         }
     }
@@ -135,7 +154,7 @@ impl edge_nal::TcpAccept for TcpAccept<'_> {
 /// Implements the `Read` and `Write` traits from `embedded-io-async`, as well as the `TcpSplit` factory trait from `edge-nal`
 pub struct TcpSocket<'d> {
     /// The underlying Embassy TCP socket.
-    socket: embassy_net::tcp::TcpSocket<'d>,
+    socket: embassy_net::tcp::TcpSocket<'d, 'd>,
     /// The pool of TCP socket buffers used by this socket.
     stack_buffers: &'d dyn DynPool<TcpSocketBuffers>,
     /// The token used to identify the socket buffers in the pool.
@@ -143,38 +162,52 @@ pub struct TcpSocket<'d> {
 }
 
 impl<'d> TcpSocket<'d> {
-    fn new(
-        stack: Stack<'d>,
-        stack_buffers: &'d dyn DynPool<TcpSocketBuffers>,
-    ) -> Result<Self, TcpError> {
-        let socket_buffers = stack_buffers.alloc().ok_or(TcpError::NoBuffers)?;
+    fn new(tcp: Tcp<'d>) -> Result<Self, TcpError> {
+        let socket_buffers = tcp.buffers.alloc().ok_or(TcpError::NoBuffers)?;
 
         // SAFETY: The buffers are exclusively owned by this socket until `free` is called from
         // `Drop`, and the slices are built from the raw pointers (rather than from `&mut u8`
         // references to their first byte) so that they cover the whole buffers.
+        let socket = embassy_net::tcp::TcpSocket::new(
+            tcp.stack,
+            unsafe {
+                core::slice::from_raw_parts_mut(
+                    socket_buffers.rx_buf.as_ptr(),
+                    socket_buffers.rx_buf_len,
+                )
+            },
+            unsafe {
+                core::slice::from_raw_parts_mut(
+                    socket_buffers.tx_buf.as_ptr(),
+                    socket_buffers.tx_buf_len,
+                )
+            },
+        );
+        let mut socket = match socket {
+            Ok(socket) => socket,
+            Err(Full) => {
+                // SAFETY: no socket was created with the buffers.
+                unsafe { tcp.buffers.free(socket_buffers.token) };
+                return Err(TcpError::NoSockets);
+            }
+        };
+        let socket_buffers_token = socket_buffers.token;
+        if let Err(e) = socket.bind_to_iface(tcp.iface) {
+            drop(socket);
+            // SAFETY: the socket that used the buffers is gone.
+            unsafe { tcp.buffers.free(socket_buffers_token) };
+            return Err(e.into());
+        }
+
         Ok(Self {
-            socket: embassy_net::tcp::TcpSocket::new(
-                stack,
-                unsafe {
-                    core::slice::from_raw_parts_mut(
-                        socket_buffers.rx_buf.as_ptr(),
-                        socket_buffers.rx_buf_len,
-                    )
-                },
-                unsafe {
-                    core::slice::from_raw_parts_mut(
-                        socket_buffers.tx_buf.as_ptr(),
-                        socket_buffers.tx_buf_len,
-                    )
-                },
-            ),
-            stack_buffers,
-            buffer_token: socket_buffers.token,
+            socket,
+            stack_buffers: tcp.buffers,
+            buffer_token: socket_buffers_token,
         })
     }
 
     async fn close(&mut self, what: Close) -> Result<(), TcpError> {
-        async fn discard_all_data(rx: &mut TcpReader<'_>) -> Result<(), TcpError> {
+        async fn discard_all_data(rx: &mut TcpReader<'_, '_>) -> Result<(), TcpError> {
             let mut buf = [0; 32];
 
             while rx.read(&mut buf).await? > 0 {}
@@ -217,6 +250,8 @@ impl<'d> TcpSocket<'d> {
 impl Drop for TcpSocket<'_> {
     fn drop(&mut self) {
         self.socket.close();
+        // SAFETY: the socket field, which uses the buffers, is dropped right after this, and
+        // nothing runs in between.
         unsafe {
             self.stack_buffers.free(self.buffer_token);
         }
@@ -247,35 +282,13 @@ impl Write for TcpSocket<'_> {
 
 impl Readable for TcpSocket<'_> {
     async fn readable(&mut self) -> Result<(), Self::Error> {
-        // embassy-net's wait_read_ready() only returns when can_recv() is true (data available),
-        // but does not return when the peer closes the connection (FIN received) with empty buffer.
-        // We need to also check may_recv() to detect when peer has sent FIN.
-        //
-        // This implementation relies on smoltcp waking the recv waker when the socket state
-        // changes such that may_recv() becomes false (i.e., when FIN is received).
-        //
-        // Evidence from smoltcp 0.12.0 source (src/socket/tcp.rs):
-        // - When FIN is received in ESTABLISHED state (line 1853-1858):
-        //   https://github.com/smoltcp-rs/smoltcp/blob/d2d647090d544b1e7c142571da9d55f7280f664b/src/socket/tcp.rs#L1853-L1858
-        //   `self.set_state(State::CloseWait)` is called
-        // - The `set_state` method (lines 1315-1329) unconditionally calls:
-        //   https://github.com/smoltcp-rs/smoltcp/blob/d2d647090d544b1e7c142571da9d55f7280f664b/src/socket/tcp.rs#L1315-L1329
-        //   `self.rx_waker.wake()` with comment "Wake all tasks waiting. Even if we
-        //   haven't received/sent data, this is needed because return values of
-        //   functions may change depending on the state."
-        //
-        // Therefore, when FIN is received, the waker registered by wait_read_ready()
-        // WILL be triggered, causing our poll_fn to be re-polled, at which point
-        // may_recv() will return false and we'll return Ready.
-
+        // `wait_read_ready` returns when data is available or the peer closed the
+        // connection; `may_recv` covers a FIN that arrived before this call.
         poll_fn(|cx| {
-            // Check if peer has closed the connection (FIN received)
             if !self.socket.may_recv() {
-                // Peer has closed, socket is "readable" (will return EOF on subsequent read)
                 return Poll::Ready(());
             }
 
-            // Check if data is available by polling wait_read_ready future
             let read_ready_future = core::pin::pin!(self.socket.wait_read_ready());
             read_ready_future.poll(cx)
         })
@@ -297,39 +310,43 @@ impl TcpShutdown for TcpSocket<'_> {
 
 /// A type that represents the read half of a split TCP socket.
 /// Implements the `Read` trait from `embedded-io-async`.
-pub struct TcpSocketRead<'a>(TcpReader<'a>);
+pub struct TcpSocketRead<'a, 'd>(TcpReader<'a, 'd>);
 
-impl ErrorType for TcpSocketRead<'_> {
+impl ErrorType for TcpSocketRead<'_, '_> {
     type Error = TcpError;
 }
 
-impl Read for TcpSocketRead<'_> {
+impl Read for TcpSocketRead<'_, '_> {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
         self.0.read(buf).await.map_err(TcpError::from)
     }
 }
 
-impl Readable for TcpSocketRead<'_> {
-    /// Wait until the socket becomes readable.
-    ///
-    /// Note: TcpReader doesn't expose may_recv(), so we cannot detect FIN closure here.
-    /// This means readable() will not return when peer closes with empty buffer.
-    /// Callers using split sockets should handle 0-byte reads (EOF) appropriately.
+impl Readable for TcpSocketRead<'_, '_> {
     async fn readable(&mut self) -> Result<(), Self::Error> {
-        self.0.wait_read_ready().await;
+        poll_fn(|cx| {
+            if !self.0.may_recv() {
+                return Poll::Ready(());
+            }
+
+            let read_ready_future = core::pin::pin!(self.0.wait_read_ready());
+            read_ready_future.poll(cx)
+        })
+        .await;
+
         Ok(())
     }
 }
 
 /// A type that represents the write half of a split TCP socket.
 /// Implements the `Write` trait from `embedded-io-async`.
-pub struct TcpSocketWrite<'a>(TcpWriter<'a>);
+pub struct TcpSocketWrite<'a, 'd>(TcpWriter<'a, 'd>);
 
-impl ErrorType for TcpSocketWrite<'_> {
+impl ErrorType for TcpSocketWrite<'_, '_> {
     type Error = TcpError;
 }
 
-impl Write for TcpSocketWrite<'_> {
+impl Write for TcpSocketWrite<'_, '_> {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
         self.0.write(buf).await.map_err(TcpError::from)
     }
@@ -339,14 +356,14 @@ impl Write for TcpSocketWrite<'_> {
     }
 }
 
-impl TcpSplit for TcpSocket<'_> {
+impl<'d> TcpSplit for TcpSocket<'d> {
     type Read<'a>
-        = TcpSocketRead<'a>
+        = TcpSocketRead<'a, 'd>
     where
         Self: 'a;
 
     type Write<'a>
-        = TcpSocketWrite<'a>
+        = TcpSocketWrite<'a, 'd>
     where
         Self: 'a;
 
@@ -365,10 +382,14 @@ pub enum TcpError {
     General(Error),
     /// An error that occurred while connecting.
     Connect(ConnectError),
+    /// An error that occurred while listening.
+    Listen(ListenError),
     /// An error that occurred while accepting a connection.
     Accept(AcceptError),
     /// No TCP socket buffers available.
     NoBuffers,
+    /// The stack has no room for another TCP socket or listener.
+    NoSockets,
     /// The provided socket address uses an unsupported protocol.
     UnsupportedProto,
 }
@@ -385,9 +406,21 @@ impl From<ConnectError> for TcpError {
     }
 }
 
+impl From<ListenError> for TcpError {
+    fn from(e: ListenError) -> Self {
+        TcpError::Listen(e)
+    }
+}
+
 impl From<AcceptError> for TcpError {
     fn from(e: AcceptError) -> Self {
         TcpError::Accept(e)
+    }
+}
+
+impl From<Full> for TcpError {
+    fn from(_: Full) -> Self {
+        TcpError::NoSockets
     }
 }
 
@@ -396,8 +429,10 @@ impl Display for TcpError {
         match self {
             TcpError::General(e) => write!(f, "TCP general error: {:?}", e),
             TcpError::Connect(e) => write!(f, "TCP connect error: {:?}", e),
+            TcpError::Listen(e) => write!(f, "TCP listen error: {:?}", e),
             TcpError::Accept(e) => write!(f, "TCP accept error: {:?}", e),
             TcpError::NoBuffers => write!(f, "TCP no buffers available"),
+            TcpError::NoSockets => write!(f, "TCP no sockets available"),
             TcpError::UnsupportedProto => write!(f, "TCP unsupported protocol"),
         }
     }
@@ -412,9 +447,8 @@ impl embedded_io_async::Error for TcpError {
             | TcpError::Connect(ConnectError::ConnectionReset)
             | TcpError::Accept(AcceptError::ConnectionReset) => ErrorKind::ConnectionReset,
             TcpError::Connect(ConnectError::TimedOut) => ErrorKind::TimedOut,
-            TcpError::Connect(_) => ErrorKind::Other,
-            TcpError::Accept(_) => ErrorKind::Other,
-            TcpError::NoBuffers => ErrorKind::OutOfMemory,
+            TcpError::Connect(_) | TcpError::Listen(_) | TcpError::Accept(_) => ErrorKind::Other,
+            TcpError::NoBuffers | TcpError::NoSockets => ErrorKind::OutOfMemory,
             TcpError::UnsupportedProto => ErrorKind::InvalidInput,
         }
     }
@@ -483,11 +517,13 @@ impl<const N: usize, const TX_SZ: usize, const RX_SZ: usize> DynPool<TcpSocketBu
 
 #[cfg(test)]
 mod test {
-    use embassy_net::StackResources;
+    extern crate std;
+
+    use embassy_net::StackStorage;
 
     use crate::sealed::SealedDynPool;
 
-    use super::{TcpBuffers, TcpSocket};
+    use super::{Tcp, TcpBuffers, TcpError, TcpSocket};
 
     #[test]
     fn buffers_alloc_free() {
@@ -536,21 +572,23 @@ mod test {
 
     #[test]
     fn socket_new_and_drop() {
-        let mut resources = StackResources::<2>::new();
-        let (stack, _runner) = crate::test::stack(&mut resources);
+        let mut storage = StackStorage::new();
+        let mut driver = crate::test::DummyDriver;
+        let (stack, _runner) = crate::test::stack(&mut storage, &mut driver);
 
         let pool = TcpBuffers::<1, 16, 16>::new();
+        let tcp = Tcp::new(stack, &pool);
 
-        let Ok(socket) = TcpSocket::new(stack, &pool) else {
+        let Ok(socket) = TcpSocket::new(tcp) else {
             panic!("socket creation failed");
         };
 
         // The only slot of the pool is taken by the socket
-        assert!(TcpSocket::new(stack, &pool).is_err());
+        assert!(TcpSocket::new(tcp).is_err());
 
         // Dropping the socket returns its buffers to the pool
         drop(socket);
-        assert!(TcpSocket::new(stack, &pool).is_ok());
+        assert!(TcpSocket::new(tcp).is_ok());
     }
 
     /// A connection that the peer resets before `accept` gets to it is skipped, and
@@ -567,9 +605,7 @@ mod test {
         use embassy_futures::select::{select3, Either3};
         use embassy_futures::{block_on, poll_once, yield_now};
 
-        use crate::{to_emb_socket, to_net_socket};
-
-        use super::Tcp;
+        use crate::to_emb_socket;
 
         /// Lets the packets in flight reach the other stack.
         async fn settle() {
@@ -578,15 +614,15 @@ mod test {
             }
         }
 
-        let (server_driver, client_driver) = crate::test::pipe();
+        let (mut server_driver, mut client_driver) = crate::test::pipe();
 
-        let mut server_resources = StackResources::<4>::new();
+        let mut server_storage = StackStorage::new();
         let (server_stack, mut server_runner) =
-            crate::test::stack_on(server_driver, 1, &mut server_resources);
+            crate::test::stack_on(&mut server_storage, &mut server_driver, 1);
 
-        let mut client_resources = StackResources::<4>::new();
+        let mut client_storage = StackStorage::new();
         let (client_stack, mut client_runner) =
-            crate::test::stack_on(client_driver, 2, &mut client_resources);
+            crate::test::stack_on(&mut client_storage, &mut client_driver, 2);
 
         let server_buffers = TcpBuffers::<1, 256, 256>::new();
         let client_buffers = TcpBuffers::<2, 256, 256>::new();
@@ -603,37 +639,185 @@ mod test {
             // The server listens
             assert!(poll_once(&mut accept).is_pending());
 
-            // A client connects, and resets the connection once the server has it, while
+            // A client sends its SYN, which the listener queues, and drops its socket while
             // nothing polls `accept`
-            let mut socket = TcpSocket::new(client_stack, &client_buffers).unwrap();
+            let mut socket = TcpSocket::new(client).unwrap();
             socket
                 .socket
-                .connect(to_emb_socket(local).unwrap())
-                .await
+                .start_connect(to_emb_socket(local).unwrap())
                 .unwrap();
-            settle().await;
-
-            socket.abort().await.unwrap();
             settle().await;
             drop(socket);
 
-            // `accept` waits for the next connection...
+            // `accept` takes the stale attempt, which the client resets, and waits for the
+            // next connection...
             assert!(poll_once(&mut accept).is_pending());
 
             // ...and returns it, with the address of its peer
-            let (accepted, connected) = join(&mut accept, client.connect(local)).await;
-            let (remote, _accepted) = accepted.unwrap();
+            // `accept` panics at once on an error, which `connect` would otherwise wait out
+            let accepted = async { accept.await.unwrap() };
+            let ((remote, _accepted), connected) = join(accepted, client.connect(local)).await;
             let connected = connected.unwrap();
 
-            assert_eq!(
-                Some(remote),
-                connected.socket.local_endpoint().map(to_net_socket)
-            );
+            assert_eq!(Some(remote), connected.socket.local_addr().map(Into::into));
         };
 
         match block_on(select3(server_runner.run(), client_runner.run(), scenario)) {
             Either3::Third(()) => (),
             _ => unreachable!(),
         }
+    }
+
+    /// Counts the wakes of a future that the test polls by hand.
+    struct WakeCount(std::sync::atomic::AtomicUsize);
+
+    impl WakeCount {
+        fn new() -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self(std::sync::atomic::AtomicUsize::new(0)))
+        }
+
+        fn get(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl std::task::Wake for WakeCount {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// When the task that waits on the listener drops its `accept`, the next task in
+    /// `accept` is woken, and it accepts the next connection.
+    #[cfg(all(feature = "medium-ethernet", feature = "proto-ipv4"))]
+    #[test]
+    fn accept_wakes_the_next_waiter_when_one_is_dropped() {
+        use core::future::Future;
+        use core::net::SocketAddr;
+        use core::pin::pin;
+        use core::task::{Context, Poll};
+        use std::task::Waker;
+
+        use edge_nal::{TcpAccept as _, TcpBind as _};
+
+        use embassy_futures::select::{select3, Either3};
+        use embassy_futures::{block_on, yield_now};
+
+        use crate::to_emb_socket;
+
+        let (mut server_driver, mut client_driver) = crate::test::pipe();
+
+        let mut server_storage = StackStorage::new();
+        let (server_stack, mut server_runner) =
+            crate::test::stack_on(&mut server_storage, &mut server_driver, 1);
+
+        let mut client_storage = StackStorage::new();
+        let (client_stack, mut client_runner) =
+            crate::test::stack_on(&mut client_storage, &mut client_driver, 2);
+
+        let server_buffers = TcpBuffers::<2, 256, 256>::new();
+        let client_buffers = TcpBuffers::<1, 256, 256>::new();
+
+        let server = Tcp::new(server_stack, &server_buffers);
+        let client = Tcp::new(client_stack, &client_buffers);
+
+        let local = SocketAddr::from(([10, 0, 0, 1], 80));
+
+        let scenario = async {
+            let acceptor = server.bind(local).await.unwrap();
+
+            let first_wakes = WakeCount::new();
+            let first_waker = Waker::from(first_wakes.clone());
+            let second_wakes = WakeCount::new();
+            let second_waker = Waker::from(second_wakes.clone());
+
+            let mut second = pin!(acceptor.accept());
+            {
+                // The first task waits on the listener, the second one behind it. The first
+                // task is polled last, so it is the one whose waker the listener keeps.
+                let mut first = pin!(acceptor.accept());
+                let mut cx = Context::from_waker(&first_waker);
+                assert!(first.as_mut().poll(&mut cx).is_pending());
+                let mut cx = Context::from_waker(&second_waker);
+                assert!(second.as_mut().poll(&mut cx).is_pending());
+                let mut cx = Context::from_waker(&first_waker);
+                assert!(first.as_mut().poll(&mut cx).is_pending());
+            }
+
+            // A client connects after the first task is gone
+            let mut socket = TcpSocket::new(client).unwrap();
+            socket
+                .socket
+                .start_connect(to_emb_socket(local).unwrap())
+                .unwrap();
+
+            // An executor polls the second task whenever it is woken
+            let mut seen = 0;
+            for _ in 0..100 {
+                if second_wakes.get() != seen {
+                    seen = second_wakes.get();
+                    let mut cx = Context::from_waker(&second_waker);
+                    if let Poll::Ready(accepted) = second.as_mut().poll(&mut cx) {
+                        let (remote, _accepted) = accepted.unwrap();
+                        assert_eq!(Some(remote), socket.socket.local_addr().map(Into::into));
+                        assert_eq!(first_wakes.get(), 0);
+                        return;
+                    }
+                }
+                yield_now().await;
+            }
+
+            panic!("the second task did not accept the connection");
+        };
+
+        match block_on(select3(server_runner.run(), client_runner.run(), scenario)) {
+            Either3::Third(()) => (),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Tasks that wait in `accept` are not woken while no connection comes in, however
+    /// many there are.
+    #[test]
+    fn accept_waiters_stay_asleep_without_traffic() {
+        use core::future::Future;
+        use core::net::SocketAddr;
+        use core::task::{Context, Poll};
+        use std::boxed::Box;
+        use std::task::Waker;
+        use std::vec::Vec;
+
+        use edge_nal::{TcpAccept as _, TcpBind as _};
+
+        // More than the 8 waiters that a fixed waker array would hold. `accept` takes a
+        // socket before it waits, so this needs `XARXA_TCP_SOCKET_COUNT` of 9 or more,
+        // which `.cargo/config.toml` sets.
+        const WAITERS: usize = 9;
+
+        let mut storage = StackStorage::new();
+        let mut driver = crate::test::DummyDriver;
+        let (stack, _runner) = crate::test::stack(&mut storage, &mut driver);
+
+        let buffers = TcpBuffers::<WAITERS, 16, 16>::new();
+        let server = Tcp::new(stack, &buffers);
+        let local = SocketAddr::from(([10, 0, 0, 1], 80));
+        let acceptor = embassy_futures::block_on(server.bind(local)).unwrap();
+
+        let wakes: Vec<_> = (0..WAITERS).map(|_| WakeCount::new()).collect();
+        let wakers: Vec<_> = wakes.iter().map(|w| Waker::from(w.clone())).collect();
+        let mut waiters: Vec<_> = (0..WAITERS).map(|_| Box::pin(acceptor.accept())).collect();
+
+        for (waiter, waker) in waiters.iter_mut().zip(&wakers) {
+            let mut cx = Context::from_waker(waker);
+            match waiter.as_mut().poll(&mut cx) {
+                Poll::Pending => {}
+                Poll::Ready(Err(TcpError::NoSockets)) => panic!(
+                    "fewer than {WAITERS} sockets: run cargo in the repo, for XARXA_TCP_SOCKET_COUNT"
+                ),
+                Poll::Ready(r) => panic!("accept returned {:?}", r.map(|(addr, _)| addr)),
+            }
+        }
+
+        assert!(wakes.iter().all(|w| w.get() == 0));
     }
 }

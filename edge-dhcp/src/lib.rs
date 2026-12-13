@@ -681,7 +681,7 @@ impl DhcpOption<'_> {
 
                     DhcpOption::ClientIdentifier(bytes.remaining())
                 }
-                CAPTIVE_URL => DhcpOption::HostName(
+                CAPTIVE_URL => DhcpOption::CaptiveUrl(
                     core::str::from_utf8(bytes.remaining()).map_err(Error::InvalidUtf8Str)?,
                 ),
                 _ => DhcpOption::Unrecognized(code, bytes.remaining()),
@@ -1219,6 +1219,24 @@ mod test {
             &mut buf,
         );
         assert_eq!(offer.iter().count(), 3);
+    }
+
+    /// The captive-portal URL survives encoding and decoding, and ends up in `Settings`
+    #[test]
+    fn test_captive_url_roundtrip() {
+        let url = "http://portal";
+        let options = [
+            DhcpOption::MessageType(MessageType::Ack),
+            DhcpOption::HostName("host"),
+            DhcpOption::CaptiveUrl(url),
+        ];
+        let packet = Packet::new_request([1; 6], 1, 0, None, false, Options::new(&options));
+
+        let mut buf = [0; 512];
+        let decoded = Packet::decode(packet.encode(&mut buf).unwrap()).unwrap();
+
+        assert!(decoded.options.iter().eq(options));
+        assert_eq!(Settings::new(&decoded).captive_url, Some(url));
     }
 
     /// `Settings` picks the first router and the first two DNS servers from a reply

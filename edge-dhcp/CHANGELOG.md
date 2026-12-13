@@ -5,6 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+* Fix the captive-portal URL option (114) being decoded as a `HostName` option
+
 ## [0.8.1] - 2026-11-28
 * Unit tests for the packet codec, the options builders, `Settings`, and the client and server state machines
 * Fix a wrong encoding of a sequence of more than one IP address (#102)

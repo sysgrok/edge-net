@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 * Unit tests for the byte cursors, the checksums and the IP/UDP codec
+* Fix panics when decoding IP and UDP packets with inconsistent length fields
 
 ## [0.8.0] - 2026-06-25
 * Breaking: update the `edge-nal` dependency

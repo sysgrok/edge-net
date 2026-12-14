@@ -404,6 +404,7 @@ impl<'a> Options<'a> {
         DhcpOption::CODE_ROUTER,
         DhcpOption::CODE_SUBNET,
         DhcpOption::CODE_DNS,
+        DhcpOption::CODE_CAPTIVE_URL,
     ];
 
     pub const fn new(options: &'a [DhcpOption<'a>]) -> Self {
@@ -1145,7 +1146,8 @@ mod test {
             DhcpOption::ParameterRequestList(&[
                 DhcpOption::CODE_ROUTER,
                 DhcpOption::CODE_SUBNET,
-                DhcpOption::CODE_DNS
+                DhcpOption::CODE_DNS,
+                DhcpOption::CODE_CAPTIVE_URL
             ]),
         ]));
 
@@ -1187,6 +1189,30 @@ mod test {
             DhcpOption::ServerIdentifier(server),
             DhcpOption::IpAddressLeaseTime(3600),
             DhcpOption::Router(Ipv4Addrs::new(&gateways)),
+            DhcpOption::DomainNameServer(Ipv4Addrs::new(&dns)),
+            DhcpOption::CaptiveUrl("http://portal"),
+        ]));
+
+        // Parameters which were not requested are not sent
+        let dns_only = Options::new(&[
+            DhcpOption::MessageType(MessageType::Request),
+            DhcpOption::ParameterRequestList(&[DhcpOption::CODE_DNS]),
+        ]);
+        let mut buf = Options::buf();
+        let ack = dns_only.reply(
+            MessageType::Ack,
+            server,
+            3600,
+            &gateways,
+            None,
+            &dns,
+            Some("http://portal"),
+            &mut buf,
+        );
+        assert!(ack.iter().eq([
+            DhcpOption::MessageType(MessageType::Ack),
+            DhcpOption::ServerIdentifier(server),
+            DhcpOption::IpAddressLeaseTime(3600),
             DhcpOption::DomainNameServer(Ipv4Addrs::new(&dns)),
         ]));
 
@@ -1278,8 +1304,7 @@ mod test {
         assert_eq!(settings.subnet, Some(Ipv4Addr::new(255, 255, 255, 0)));
         assert_eq!(settings.dns1, Some(dns[0]));
         assert_eq!(settings.dns2, Some(dns[1]));
-        // The captive URL was not requested, so it is absent
-        assert_eq!(settings.captive_url, None);
+        assert_eq!(settings.captive_url, Some("http://portal"));
 
         // A NAK yields empty settings
         let mut buf = Options::buf();

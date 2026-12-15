@@ -404,6 +404,7 @@ impl<'a> Options<'a> {
         DhcpOption::CODE_ROUTER,
         DhcpOption::CODE_SUBNET,
         DhcpOption::CODE_DNS,
+        DhcpOption::CODE_CAPTIVE_URL,
     ];
 
     pub const fn new(options: &'a [DhcpOption<'a>]) -> Self {
@@ -681,7 +682,7 @@ impl DhcpOption<'_> {
 
                     DhcpOption::ClientIdentifier(bytes.remaining())
                 }
-                CAPTIVE_URL => DhcpOption::HostName(
+                CAPTIVE_URL => DhcpOption::CaptiveUrl(
                     core::str::from_utf8(bytes.remaining()).map_err(Error::InvalidUtf8Str)?,
                 ),
                 _ => DhcpOption::Unrecognized(code, bytes.remaining()),
@@ -1145,7 +1146,8 @@ mod test {
             DhcpOption::ParameterRequestList(&[
                 DhcpOption::CODE_ROUTER,
                 DhcpOption::CODE_SUBNET,
-                DhcpOption::CODE_DNS
+                DhcpOption::CODE_DNS,
+                DhcpOption::CODE_CAPTIVE_URL
             ]),
         ]));
 
@@ -1188,6 +1190,30 @@ mod test {
             DhcpOption::IpAddressLeaseTime(3600),
             DhcpOption::Router(Ipv4Addrs::new(&gateways)),
             DhcpOption::DomainNameServer(Ipv4Addrs::new(&dns)),
+            DhcpOption::CaptiveUrl("http://portal"),
+        ]));
+
+        // Parameters which were not requested are not sent
+        let dns_only = Options::new(&[
+            DhcpOption::MessageType(MessageType::Request),
+            DhcpOption::ParameterRequestList(&[DhcpOption::CODE_DNS]),
+        ]);
+        let mut buf = Options::buf();
+        let ack = dns_only.reply(
+            MessageType::Ack,
+            server,
+            3600,
+            &gateways,
+            None,
+            &dns,
+            Some("http://portal"),
+            &mut buf,
+        );
+        assert!(ack.iter().eq([
+            DhcpOption::MessageType(MessageType::Ack),
+            DhcpOption::ServerIdentifier(server),
+            DhcpOption::IpAddressLeaseTime(3600),
+            DhcpOption::DomainNameServer(Ipv4Addrs::new(&dns)),
         ]));
 
         // A NAK carries no configuration
@@ -1219,6 +1245,24 @@ mod test {
             &mut buf,
         );
         assert_eq!(offer.iter().count(), 3);
+    }
+
+    /// The captive-portal URL survives encoding and decoding, and ends up in `Settings`
+    #[test]
+    fn test_captive_url_roundtrip() {
+        let url = "http://portal";
+        let options = [
+            DhcpOption::MessageType(MessageType::Ack),
+            DhcpOption::HostName("host"),
+            DhcpOption::CaptiveUrl(url),
+        ];
+        let packet = Packet::new_request([1; 6], 1, 0, None, false, Options::new(&options));
+
+        let mut buf = [0; 512];
+        let decoded = Packet::decode(packet.encode(&mut buf).unwrap()).unwrap();
+
+        assert!(decoded.options.iter().eq(options));
+        assert_eq!(Settings::new(&decoded).captive_url, Some(url));
     }
 
     /// `Settings` picks the first router and the first two DNS servers from a reply
@@ -1260,8 +1304,7 @@ mod test {
         assert_eq!(settings.subnet, Some(Ipv4Addr::new(255, 255, 255, 0)));
         assert_eq!(settings.dns1, Some(dns[0]));
         assert_eq!(settings.dns2, Some(dns[1]));
-        // The captive URL was not requested, so it is absent
-        assert_eq!(settings.captive_url, None);
+        assert_eq!(settings.captive_url, Some("http://portal"));
 
         // A NAK yields empty settings
         let mut buf = Options::buf();

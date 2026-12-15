@@ -269,6 +269,14 @@ pub async fn udp_receive<T: RawReceive, const N: usize>(
             }
             Ok(None) => continue,
             Err(raw::Error::InvalidFormat) | Err(raw::Error::InvalidChecksum) => continue,
+            // A truncated packet, or one received into a too-small buffer, must not end the receive
+            Err(raw::Error::DataUnderflow) => {
+                warn!(
+                    "Skipping a packet shorter than its IP or UDP length (buffer size: {})",
+                    N
+                );
+                continue;
+            }
             Err(other) => Err(other)?,
         }
     };

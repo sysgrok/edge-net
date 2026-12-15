@@ -226,7 +226,14 @@ impl Lease {
                 let buf = unsafe { Self::unsafe_reborrow(buf) };
 
                 let (len, _remote) = result.map_err(Error::Io)?;
-                let reply = Packet::decode(&buf[..len])?;
+                let reply = match Packet::decode(&buf[..len]) {
+                    Ok(reply) => reply,
+                    // Replies are broadcast, so a broken one may not even be meant for us
+                    Err(err) => {
+                        warn!("Decoding packet returned error: {:?}", err);
+                        continue;
+                    }
+                };
 
                 if client.is_offer(&reply, xid) {
                     let settings = Settings::new(&reply);
@@ -303,7 +310,14 @@ impl Lease {
 
                 let packet = &buf[..len];
 
-                let reply = Packet::decode(packet)?;
+                let reply = match Packet::decode(packet) {
+                    Ok(reply) => reply,
+                    // Replies are broadcast, so a broken one may not even be meant for us
+                    Err(err) => {
+                        warn!("Decoding packet returned error: {:?}", err);
+                        continue;
+                    }
+                };
 
                 if client.is_ack(&reply, xid) {
                     let settings = Settings::new(&reply);

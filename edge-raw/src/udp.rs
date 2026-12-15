@@ -154,6 +154,10 @@ impl UdpPacketHeader {
         }
 
         let len = hdr.len as usize;
+        if len < Self::SIZE {
+            Err(Error::InvalidFormat)?;
+        }
+
         if packet.len() < len {
             Err(Error::DataUnderflow)?;
         }

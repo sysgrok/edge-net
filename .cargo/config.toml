@@ -3,3 +3,5 @@
 # which Miri otherwise reports as a leak when the test process exits.
 # An explicitly set `MIRIFLAGS` in the environment takes precedence over this default.
 MIRIFLAGS = "-Zmiri-ignore-leaks"
+# The `accept` tests of edge-nal-embassy wait with more sockets than xarxa's default of 4.
+XARXA_TCP_SOCKET_COUNT = "16"

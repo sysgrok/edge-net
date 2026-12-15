@@ -4,12 +4,17 @@
 #![allow(clippy::uninlined_format_args)]
 #![allow(unknown_lints)]
 
+#[cfg(feature = "tcp")]
 use core::cell::{Cell, UnsafeCell};
+#[cfg(feature = "tcp")]
 use core::mem::MaybeUninit;
+#[cfg(any(feature = "tcp", feature = "udp"))]
 use core::net::{IpAddr, SocketAddr};
+#[cfg(feature = "tcp")]
 use core::ptr::NonNull;
 
-use embassy_net::{IpAddress, IpEndpoint, IpListenEndpoint};
+#[cfg(any(feature = "tcp", feature = "udp"))]
+use embassy_net::wire::{IpAddr as EmbIpAddr, ListenSocketAddr, SocketAddr as EmbSocketAddr};
 
 #[cfg(feature = "dns")]
 pub use dns::*;
@@ -18,6 +23,7 @@ pub use tcp::*;
 #[cfg(feature = "udp")]
 pub use udp::*;
 
+#[cfg(feature = "tcp")]
 use crate::sealed::SealedDynPool;
 
 // This mod MUST go first, so that the others see its macros.
@@ -32,14 +38,17 @@ mod udp;
 
 /// A const-generics-erased trait variant of `Pool`
 ///
-/// Allows for types like `Tcp`, `TcpSocket`, `Udp` and `UdpSocket` that do reference the
-/// pool to erase the const-generics set on the Pool object type when used for TCP and UDP buffers.
+/// Allows for types like `Tcp` and `TcpSocket` that do reference the pool to erase the
+/// const-generics set on the Pool object type when used for TCP buffers.
 ///
 /// To erase the type of the pool itself, these types use `&dyn DynPool<B>`
+#[cfg(feature = "tcp")]
 pub trait DynPool<B>: SealedDynPool<B> {}
 
+#[cfg(feature = "tcp")]
 impl<T, B> DynPool<B> for &T where T: DynPool<B> {}
 
+#[cfg(feature = "tcp")]
 mod sealed {
     use core::ptr::NonNull;
 
@@ -72,11 +81,13 @@ mod sealed {
 }
 
 /// A simple fixed-size pool allocator for `T`.
+#[cfg(feature = "tcp")]
 pub struct Pool<T, const N: usize> {
     used: [Cell<bool>; N],
     data: [UnsafeCell<MaybeUninit<T>>; N],
 }
 
+#[cfg(feature = "tcp")]
 impl<T, const N: usize> Pool<T, N> {
     #[allow(clippy::declare_interior_mutable_const)]
     const VALUE: Cell<bool> = Cell::new(false);
@@ -92,12 +103,14 @@ impl<T, const N: usize> Pool<T, N> {
     }
 }
 
+#[cfg(feature = "tcp")]
 impl<T, const N: usize> Default for Pool<T, N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "tcp")]
 impl<T, const N: usize> Pool<T, N> {
     /// Allocate an object from the pool.
     ///
@@ -131,35 +144,31 @@ impl<T, const N: usize> Pool<T, N> {
     }
 }
 
-/// Convert an embassy-net `IpEndpoint` to a standard library `SocketAddr`.
-pub(crate) fn to_net_socket(socket: IpEndpoint) -> SocketAddr {
-    SocketAddr::new(socket.addr.into(), socket.port)
+/// Convert a standard library `SocketAddr`, if the stack supports its IP version.
+#[cfg(any(feature = "tcp", feature = "udp"))]
+pub(crate) fn to_emb_socket(socket: SocketAddr) -> Option<EmbSocketAddr> {
+    Some(EmbSocketAddr::new(to_emb_addr(socket.ip())?, socket.port()))
 }
 
-/// Convert an embassy-net `IpListenEndpoint` to a standard library `SocketAddr`.
-pub(crate) fn to_emb_socket(socket: SocketAddr) -> Option<IpEndpoint> {
-    Some(IpEndpoint {
-        addr: to_emb_addr(socket.ip())?,
-        port: socket.port(),
-    })
-}
-
-/// Convert a standard library `SocketAddr` to an embassy-net `IpListenEndpoint`.
-pub(crate) fn to_emb_bind_socket(socket: SocketAddr) -> Option<IpListenEndpoint> {
+/// Convert a standard library `SocketAddr` to the address to listen on. An unspecified IP
+/// listens on every address.
+#[cfg(any(feature = "tcp", feature = "udp"))]
+pub(crate) fn to_emb_bind_socket(socket: SocketAddr) -> Option<ListenSocketAddr> {
     let addr = if socket.ip().is_unspecified() {
         None
     } else {
         Some(to_emb_addr(socket.ip())?)
     };
 
-    Some(IpListenEndpoint {
+    Some(ListenSocketAddr {
         addr,
         port: socket.port(),
     })
 }
 
-/// Convert an embassy-net `IpAddress` to a standard library `IpAddr`.
-pub(crate) fn to_emb_addr(addr: IpAddr) -> Option<IpAddress> {
+/// Convert a standard library `IpAddr`, if the stack supports its version.
+#[cfg(any(feature = "tcp", feature = "udp"))]
+pub(crate) fn to_emb_addr(addr: IpAddr) -> Option<EmbIpAddr> {
     match addr {
         #[cfg(feature = "proto-ipv4")]
         IpAddr::V4(addr) => Some(addr.into()),
@@ -176,16 +185,19 @@ pub(crate) mod test {
 
     #[cfg(feature = "medium-ethernet")]
     use core::cell::RefCell;
-    use core::task::Context;
+    use core::task::Waker;
 
+    use std::boxed::Box;
     #[cfg(feature = "medium-ethernet")]
-    use std::{collections::VecDeque, rc::Rc, vec, vec::Vec};
+    use std::{collections::VecDeque, rc::Rc, vec::Vec};
 
-    use embassy_net::driver::{Capabilities, Driver, HardwareAddress, LinkState, RxToken, TxToken};
-    use embassy_net::{
-        Config, Ipv4Address, Ipv4Cidr, Runner, Stack, StackResources, StaticConfigV4,
+    use embassy_net::driver::{
+        Capabilities, Driver, DriverBuf, HardwareAddress, LinkState, NotSupported, RxWanted,
     };
+    use embassy_net::wire::{IpCidr, Ipv4Addr, Ipv4Cidr};
+    use embassy_net::{Runner, Stack, StackStorage, StaticPool};
 
+    #[cfg(feature = "tcp")]
     use super::Pool;
 
     /// A no-op `defmt` logger, so that the tests link when the `defmt` feature is enabled.
@@ -215,52 +227,39 @@ pub(crate) mod test {
     /// the socket buffers management and never actually communicate.
     pub(crate) struct DummyDriver;
 
-    /// A token type that is never constructed, as `DummyDriver` never produces any tokens.
-    pub(crate) enum Never {}
-
-    impl RxToken for Never {
-        fn consume<R, F>(self, _f: F) -> R
-        where
-            F: FnOnce(&mut [u8]) -> R,
-        {
-            match self {}
-        }
-    }
-
-    impl TxToken for Never {
-        fn consume<R, F>(self, _len: usize, _f: F) -> R
-        where
-            F: FnOnce(&mut [u8]) -> R,
-        {
-            match self {}
-        }
-    }
-
     impl Driver for DummyDriver {
-        type RxToken<'a> = Never;
-        type TxToken<'a> = Never;
-
-        fn receive(&mut self, _cx: &mut Context) -> Option<(Never, Never)> {
-            None
-        }
-
-        fn transmit(&mut self, _cx: &mut Context) -> Option<Never> {
-            None
-        }
-
-        fn link_state(&mut self, _cx: &mut Context) -> LinkState {
-            LinkState::Down
-        }
-
         fn capabilities(&self) -> Capabilities {
-            let mut caps = Capabilities::default();
-            caps.max_transmission_unit = 1514;
-
-            caps
+            Capabilities::default()
         }
 
         fn hardware_address(&self) -> HardwareAddress {
             HardwareAddress::Ethernet([2, 0, 0, 0, 0, 1])
+        }
+
+        fn link_state(&mut self) -> LinkState {
+            LinkState::Down
+        }
+
+        fn register_waker(&mut self, _waker: &Waker) -> Result<(), NotSupported> {
+            Ok(())
+        }
+
+        fn rx_wanted(&mut self) -> RxWanted {
+            RxWanted::default()
+        }
+
+        fn rx_give(&mut self, _buf: DriverBuf) {}
+
+        fn receive(&mut self) -> Option<DriverBuf> {
+            None
+        }
+
+        fn can_transmit(&mut self) -> bool {
+            false
+        }
+
+        fn transmit(&mut self, buf: DriverBuf) -> Result<(), DriverBuf> {
+            Err(buf)
         }
     }
 
@@ -275,69 +274,55 @@ pub(crate) mod test {
         mac: [u8; 6],
         tx: Rc<RefCell<VecDeque<Vec<u8>>>>,
         rx: Rc<RefCell<VecDeque<Vec<u8>>>>,
-    }
-
-    /// A packet that a `PipeDriver` received.
-    #[cfg(feature = "medium-ethernet")]
-    pub(crate) struct PipeRx(Vec<u8>);
-
-    /// A packet that a `PipeDriver` sends to the other end.
-    #[cfg(feature = "medium-ethernet")]
-    pub(crate) struct PipeTx<'a>(&'a RefCell<VecDeque<Vec<u8>>>);
-
-    #[cfg(feature = "medium-ethernet")]
-    impl RxToken for PipeRx {
-        fn consume<R, F>(mut self, f: F) -> R
-        where
-            F: FnOnce(&mut [u8]) -> R,
-        {
-            f(&mut self.0)
-        }
-    }
-
-    #[cfg(feature = "medium-ethernet")]
-    impl TxToken for PipeTx<'_> {
-        fn consume<R, F>(self, len: usize, f: F) -> R
-        where
-            F: FnOnce(&mut [u8]) -> R,
-        {
-            let mut packet = vec![0; len];
-            let result = f(&mut packet);
-
-            self.0.borrow_mut().push_back(packet);
-
-            result
-        }
+        /// The buffer the stack gave to receive the next packet into.
+        rx_buf: Option<DriverBuf>,
     }
 
     #[cfg(feature = "medium-ethernet")]
     impl Driver for PipeDriver {
-        type RxToken<'a> = PipeRx;
-        type TxToken<'a> = PipeTx<'a>;
-
-        fn receive(&mut self, _cx: &mut Context) -> Option<(PipeRx, PipeTx<'_>)> {
-            let packet = self.rx.borrow_mut().pop_front()?;
-
-            Some((PipeRx(packet), PipeTx(&self.tx)))
-        }
-
-        fn transmit(&mut self, _cx: &mut Context) -> Option<PipeTx<'_>> {
-            Some(PipeTx(&self.tx))
-        }
-
-        fn link_state(&mut self, _cx: &mut Context) -> LinkState {
-            LinkState::Up
-        }
-
         fn capabilities(&self) -> Capabilities {
-            let mut caps = Capabilities::default();
-            caps.max_transmission_unit = 1514;
-
-            caps
+            Capabilities::default()
         }
 
         fn hardware_address(&self) -> HardwareAddress {
             HardwareAddress::Ethernet(self.mac)
+        }
+
+        fn register_waker(&mut self, _waker: &Waker) -> Result<(), NotSupported> {
+            Ok(())
+        }
+
+        fn rx_wanted(&mut self) -> RxWanted {
+            let starved = self.rx_buf.is_none();
+
+            RxWanted {
+                count: starved as usize,
+                starved,
+            }
+        }
+
+        fn rx_give(&mut self, buf: DriverBuf) {
+            self.rx_buf = Some(buf);
+        }
+
+        fn receive(&mut self) -> Option<DriverBuf> {
+            let buf = self.rx_buf.as_mut()?;
+            let packet = self.rx.borrow_mut().pop_front()?;
+
+            buf.set_len(packet.len());
+            buf.copy_from_slice(&packet);
+
+            self.rx_buf.take()
+        }
+
+        fn can_transmit(&mut self) -> bool {
+            true
+        }
+
+        fn transmit(&mut self, buf: DriverBuf) -> Result<(), DriverBuf> {
+            self.tx.borrow_mut().push_back(buf.to_vec());
+
+            Ok(())
         }
     }
 
@@ -352,40 +337,43 @@ pub(crate) mod test {
                 mac: [2, 0, 0, 0, 0, 1],
                 tx: a.clone(),
                 rx: b.clone(),
+                rx_buf: None,
             },
             PipeDriver {
                 mac: [2, 0, 0, 0, 0, 2],
                 tx: b,
                 rx: a,
+                rx_buf: None,
             },
         )
     }
 
     /// Create a `Stack` backed by `DummyDriver`, for the socket tests.
-    pub(crate) fn stack<const SOCK: usize>(
-        resources: &mut StackResources<SOCK>,
-    ) -> (Stack<'_>, Runner<'_, DummyDriver>) {
-        stack_on(DummyDriver, 1, resources)
+    pub(crate) fn stack<'d>(
+        storage: &'d mut StackStorage<'d>,
+        driver: &'d mut DummyDriver,
+    ) -> (Stack<'d>, Runner<'d>) {
+        stack_on(storage, driver, 1)
     }
 
-    /// Create a `Stack` backed by `driver`, with the address 10.0.0.`host`/24.
-    pub(crate) fn stack_on<D: Driver, const SOCK: usize>(
-        driver: D,
+    /// Create a `Stack` with one interface on `driver`, with the address 10.0.0.`host`/24.
+    pub(crate) fn stack_on<'d>(
+        storage: &'d mut StackStorage<'d>,
+        driver: &'d mut dyn Driver,
         host: u8,
-        resources: &mut StackResources<SOCK>,
-    ) -> (Stack<'_>, Runner<'_, D>) {
-        embassy_net::new(
-            driver,
-            Config::ipv4_static(StaticConfigV4 {
-                address: Ipv4Cidr::new(Ipv4Address::new(10, 0, 0, host), 24),
-                gateway: None,
-                dns_servers: Default::default(),
-            }),
-            resources,
-            0,
-        )
+    ) -> (Stack<'d>, Runner<'d>) {
+        let pool = Box::leak(Box::new(StaticPool::<1514, 16>::new()));
+        let (stack, runner) = Stack::new(storage, pool, 0);
+
+        let iface = stack.add_iface_borrowed(driver).unwrap();
+        iface
+            .set_ip_addrs([IpCidr::V4(Ipv4Cidr::new(Ipv4Addr::new(10, 0, 0, host), 24))])
+            .unwrap();
+
+        (stack, runner)
     }
 
+    #[cfg(feature = "tcp")]
     #[test]
     fn pool_alloc_free() {
         let pool = Pool::<u32, 2>::new();

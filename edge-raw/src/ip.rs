@@ -188,7 +188,13 @@ impl Ipv4PacketHeader {
                 }
             }
 
+            // Must be checked before computing the checksum, which covers `hlen` bytes
             let len = hdr.len as usize;
+            let hdr_len = hdr.hlen as usize;
+            if hdr_len < Self::MIN_SIZE || len < hdr_len {
+                Err(Error::InvalidFormat)?;
+            }
+
             if packet.len() < len {
                 Err(Error::DataUnderflow)?;
             }
@@ -201,13 +207,7 @@ impl Ipv4PacketHeader {
                 Err(Error::InvalidChecksum)?;
             }
 
-            let packet = &packet[..len];
-            let hdr_len = hdr.hlen as usize;
-            if packet.len() < hdr_len {
-                Err(Error::DataUnderflow)?;
-            }
-
-            Ok(Some((hdr, &packet[hdr_len..])))
+            Ok(Some((hdr, &packet[hdr_len..len])))
         } else {
             Err(Error::InvalidFormat)
         }

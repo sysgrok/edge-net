@@ -248,6 +248,15 @@ pub async fn udp_receive<T: RawReceive, const N: usize>(
     let (len, local, remote, remote_mac) = loop {
         let (len, remote_mac) = socket.receive(buf).await.map_err(Error::Io)?;
 
+        // For a truncated packet, `receive` returns its full length
+        if len > buf.len() {
+            warn!(
+                "Dropping a truncated packet of {} bytes (buffer size: {})",
+                len, N
+            );
+            continue;
+        }
+
         match raw::ip_udp_decode(&buf[..len], filter_remote, filter_local) {
             Ok(Some((remote, local, data))) => {
                 if data.len() > buffer.len() {
@@ -260,6 +269,14 @@ pub async fn udp_receive<T: RawReceive, const N: usize>(
             }
             Ok(None) => continue,
             Err(raw::Error::InvalidFormat) | Err(raw::Error::InvalidChecksum) => continue,
+            // A truncated packet, or one received into a too-small buffer, must not end the receive
+            Err(raw::Error::DataUnderflow) => {
+                warn!(
+                    "Skipping a packet shorter than its IP or UDP length (buffer size: {})",
+                    N
+                );
+                continue;
+            }
             Err(other) => Err(other)?,
         }
     };

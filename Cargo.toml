@@ -157,8 +157,10 @@ edge-nal-embassy = { version = "0.9.1", path = "edge-nal-embassy", default-featu
 edge-nal-tls = { version = "0.4", path = "edge-nal-tls", default-features = false }
 edge-nal-openthread = { version = "0.4", path = "edge-nal-openthread", default-features = false }
 
-# embassy-net takes these from its own repository, so the crates.io copies must be the same.
 [patch.crates-io]
+# TEMPORARY: embassy-net takes these from its own repository, so the crates.io copies must be the same.
 embassy-time = { git = "https://github.com/embassy-rs/embassy", rev = "7a3c622616fd2d33cbc8e17520dd759746aebd47" }
 embassy-time-driver = { git = "https://github.com/embassy-rs/embassy", rev = "7a3c622616fd2d33cbc8e17520dd759746aebd47" }
 embassy-time-queue-utils = { git = "https://github.com/embassy-rs/embassy", rev = "7a3c622616fd2d33cbc8e17520dd759746aebd47" }
+# TEMPORARY: openthread `main`, with TCP (esp-rs/openthread#133), until its release
+openthread = { git = "https://github.com/esp-rs/openthread" }

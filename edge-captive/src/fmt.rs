@@ -2,6 +2,7 @@
 //!
 //! The module also defines:
 //! - Custom versions of the core assert macros (`assert!`, `assert_eq!`, etc.) that use the `defmt` macros if the `defmt` feature is enabled.
+//!   Tests use the core macros, as they compare types that do not implement `defmt::Format`.
 //! - Custom versions of the `panic!`, `todo!`, and `unreachable!` macros that use the `defmt` macros if the `defmt` feature is enabled.
 //! - A custom `unwrap!` macro that uses the `defmt` macros if the `defmt` feature is enabled, otherwise it uses the standard library's `unwrap` method.
 //! - A custom `Bytes` struct that formats byte slices as hex in a way compatible with `defmt`.
@@ -14,9 +15,9 @@ use core::fmt::{Debug, Display, LowerHex};
 macro_rules! assert {
     ($($x:tt)*) => {
         {
-            #[cfg(not(feature = "defmt"))]
+            #[cfg(any(not(feature = "defmt"), test))]
             ::core::assert!($($x)*);
-            #[cfg(feature = "defmt")]
+            #[cfg(all(feature = "defmt", not(test)))]
             ::defmt::assert!($($x)*);
         }
     };
@@ -26,9 +27,9 @@ macro_rules! assert {
 macro_rules! assert_eq {
     ($($x:tt)*) => {
         {
-            #[cfg(not(feature = "defmt"))]
+            #[cfg(any(not(feature = "defmt"), test))]
             ::core::assert_eq!($($x)*);
-            #[cfg(feature = "defmt")]
+            #[cfg(all(feature = "defmt", not(test)))]
             ::defmt::assert_eq!($($x)*);
         }
     };
@@ -38,9 +39,9 @@ macro_rules! assert_eq {
 macro_rules! assert_ne {
     ($($x:tt)*) => {
         {
-            #[cfg(not(feature = "defmt"))]
+            #[cfg(any(not(feature = "defmt"), test))]
             ::core::assert_ne!($($x)*);
-            #[cfg(feature = "defmt")]
+            #[cfg(all(feature = "defmt", not(test)))]
             ::defmt::assert_ne!($($x)*);
         }
     };
@@ -50,9 +51,9 @@ macro_rules! assert_ne {
 macro_rules! debug_assert {
     ($($x:tt)*) => {
         {
-            #[cfg(not(feature = "defmt"))]
+            #[cfg(any(not(feature = "defmt"), test))]
             ::core::debug_assert!($($x)*);
-            #[cfg(feature = "defmt")]
+            #[cfg(all(feature = "defmt", not(test)))]
             ::defmt::debug_assert!($($x)*);
         }
     };
@@ -62,9 +63,9 @@ macro_rules! debug_assert {
 macro_rules! debug_assert_eq {
     ($($x:tt)*) => {
         {
-            #[cfg(not(feature = "defmt"))]
+            #[cfg(any(not(feature = "defmt"), test))]
             ::core::debug_assert_eq!($($x)*);
-            #[cfg(feature = "defmt")]
+            #[cfg(all(feature = "defmt", not(test)))]
             ::defmt::debug_assert_eq!($($x)*);
         }
     };
@@ -74,9 +75,9 @@ macro_rules! debug_assert_eq {
 macro_rules! debug_assert_ne {
     ($($x:tt)*) => {
         {
-            #[cfg(not(feature = "defmt"))]
+            #[cfg(any(not(feature = "defmt"), test))]
             ::core::debug_assert_ne!($($x)*);
-            #[cfg(feature = "defmt")]
+            #[cfg(all(feature = "defmt", not(test)))]
             ::defmt::debug_assert_ne!($($x)*);
         }
     };

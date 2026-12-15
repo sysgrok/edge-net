@@ -338,6 +338,15 @@ where
                     .await
                     .map_err(MdnsIoError::IoError)?;
 
+                // For a truncated datagram, `receive` returns its full length
+                if len > recv_buf.as_mut().len() {
+                    warn!(
+                        "Dropping a truncated message of {} bytes from {}",
+                        len, remote
+                    );
+                    continue;
+                }
+
                 debug!("Got mDNS query from {}", remote);
 
                 {

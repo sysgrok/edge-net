@@ -177,6 +177,8 @@ impl<'a> Packet<'a> {
     const BOOT_REQUEST: u8 = 1; // From Client
     const BOOT_REPLY: u8 = 2; // From Server
 
+    const BROADCAST_FLAG: u16 = 0x8000;
+
     const SERVER_NAME_AND_FILE_NAME: usize = 64 + 128;
 
     const END: u8 = 255;
@@ -262,7 +264,7 @@ impl<'a> Packet<'a> {
             hops: bytes.byte()?,
             xid: u32::from_be_bytes(bytes.arr()?),
             secs: u16::from_be_bytes(bytes.arr()?),
-            broadcast: u16::from_be_bytes(bytes.arr()?) & 128 != 0,
+            broadcast: u16::from_be_bytes(bytes.arr()?) & Self::BROADCAST_FLAG != 0,
             ciaddr: bytes.arr()?.into(),
             yiaddr: bytes.arr()?.into(),
             siaddr: bytes.arr()?.into(),
@@ -297,7 +299,11 @@ impl<'a> Packet<'a> {
             .byte(self.hops)?
             .push(&u32::to_be_bytes(self.xid))?
             .push(&u16::to_be_bytes(self.secs))?
-            .push(&u16::to_be_bytes(if self.broadcast { 128 } else { 0 }))?
+            .push(&u16::to_be_bytes(if self.broadcast {
+                Self::BROADCAST_FLAG
+            } else {
+                0
+            }))?
             .push(&self.ciaddr.octets())?
             .push(&self.yiaddr.octets())?
             .push(&self.siaddr.octets())?
@@ -1038,6 +1044,45 @@ mod test {
         assert_eq!(decoded.broadcast, request.broadcast);
         assert_eq!(decoded.chaddr, request.chaddr);
         assert!(decoded.options.iter().eq(request.options.iter()));
+    }
+
+    /// The broadcast flag is the most significant bit of the `flags` field (RFC 2131, Figure 2)
+    #[test]
+    fn test_broadcast_flag_wire_format() {
+        for (broadcast, flags) in [(true, [0x80, 0x00]), (false, [0x00, 0x00])] {
+            let mut opt_buf = Options::buf();
+            let request = Packet::new_request(
+                [1; 6],
+                1,
+                0,
+                None,
+                broadcast,
+                Options::discover(None, &mut opt_buf),
+            );
+
+            let mut buf = [0; 512];
+            let data = request.encode(&mut buf).unwrap();
+
+            assert_eq!(data[10..12], flags);
+            assert_eq!(Packet::decode(data).unwrap().broadcast, broadcast);
+        }
+
+        // The remaining bits are reserved, and ignored when decoding
+        let mut opt_buf = Options::buf();
+        let request = Packet::new_request(
+            [1; 6],
+            1,
+            0,
+            None,
+            false,
+            Options::discover(None, &mut opt_buf),
+        );
+
+        let mut buf = [0; 512];
+        let len = request.encode(&mut buf).unwrap().len();
+        buf[10..12].copy_from_slice(&[0x7f, 0xff]);
+
+        assert!(!Packet::decode(&buf[..len]).unwrap().broadcast);
     }
 
     /// Replies are "for us" only when the MAC, the transaction ID and the reply flag all match

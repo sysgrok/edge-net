@@ -38,6 +38,7 @@ embedded-io-async = { workspace = true }
 edge-nal = { workspace = true }
 embassy-net = { workspace = true }
 embassy-futures = { workspace = true }
+embassy-sync = { workspace = true }
 embassy-time = { workspace = true }
 maitake-sync = { workspace = true }
 

@@ -18,6 +18,8 @@ use embassy_net::tcp::{
 };
 use embassy_net::Stack;
 
+use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+
 use embassy_time::Duration;
 
 use embedded_io_async::{ErrorKind, ErrorType, Read, Write};
@@ -99,7 +101,7 @@ impl<'d> TcpBind for Tcp<'d> {
 
         Ok(TcpAccept {
             tcp: *self,
-            listener: Mutex::new(listener),
+            listener: Mutex::new_with_raw_mutex(listener, NoopRawMutex::new()),
         })
     }
 }
@@ -110,7 +112,9 @@ pub struct TcpAccept<'d> {
     tcp: Tcp<'d>,
     /// The listener keeps one waker, so one task at a time waits on it. The other tasks in
     /// `accept` wait for the lock, in the order they came.
-    listener: Mutex<TcpListener<'d>>,
+    ///
+    /// The stack is neither `Send` nor `Sync`, so only one executor takes the lock.
+    listener: Mutex<TcpListener<'d>, NoopRawMutex>,
 }
 
 impl<'d> edge_nal::TcpAccept for TcpAccept<'d> {
@@ -812,7 +816,8 @@ mod test {
             match waiter.as_mut().poll(&mut cx) {
                 Poll::Pending => {}
                 Poll::Ready(Err(TcpError::NoSockets)) => panic!(
-                    "fewer than {WAITERS} sockets: run cargo in the repo, for XARXA_TCP_SOCKET_COUNT"
+                    "fewer than {} sockets: run cargo in the repo, for XARXA_TCP_SOCKET_COUNT",
+                    WAITERS
                 ),
                 Poll::Ready(r) => panic!("accept returned {:?}", r.map(|(addr, _)| addr)),
             }

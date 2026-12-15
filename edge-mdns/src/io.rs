@@ -1,4 +1,3 @@
-use core::cell::RefCell;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use core::pin::pin;
@@ -137,7 +136,8 @@ where
 /// Represents an mDNS service that can respond to queries using the provided handler.
 ///
 /// This structure is generic over the mDNS handler, the UDP receiver and sender, and the
-/// raw mutex type.
+/// raw mutex type. The raw mutex can be any type that implements `ScopedRawMutex` and
+/// `ConstInit` from `mutex-traits`, such as those of `embassy-sync`.
 ///
 /// The handler is expected to be a type that implements the `MdnsHandler` trait, which
 /// allows it to handle mDNS queries and generate responses, as well as to handle mDNS
@@ -152,7 +152,7 @@ where
     send: Mutex<M, S>,
     recv_buf: RB,
     send_buf: SB,
-    rand: blocking_mutex::Mutex<M, RefCell<C>>,
+    rand: blocking_mutex::Mutex<M, C>,
     broadcast_signal: &'a Signal<M, ()>,
     wait_readable: bool,
 }
@@ -185,7 +185,7 @@ where
             send: Mutex::new(send),
             recv_buf,
             send_buf,
-            rand: blocking_mutex::Mutex::new(RefCell::new(rand)),
+            rand: blocking_mutex::Mutex::new(rand),
             broadcast_signal,
             wait_readable: false,
         }
@@ -210,7 +210,7 @@ where
     where
         T: MdnsHandler,
     {
-        let handler = blocking_mutex::Mutex::<M, _>::new(RefCell::new(handler));
+        let handler = blocking_mutex::Mutex::<M, _>::new(handler);
 
         let mut broadcast = pin!(self.broadcast(&handler));
         let mut respond = pin!(self.respond(&handler));
@@ -255,7 +255,7 @@ where
 
     async fn broadcast<T>(
         &self,
-        handler: &blocking_mutex::Mutex<M, RefCell<T>>,
+        handler: &blocking_mutex::Mutex<M, T>,
     ) -> Result<(), MdnsIoError<S::Error>>
     where
         T: MdnsHandler,
@@ -276,11 +276,7 @@ where
 
                 loop {
                     let response = match handler.lock(|handler| {
-                        handler.borrow_mut().handle_part(
-                            MdnsRequest::None,
-                            current,
-                            send_buf.as_mut(),
-                        )
+                        handler.handle_part(MdnsRequest::None, current, send_buf.as_mut())
                     }) {
                         Ok(response) => response,
                         Err(err) => {
@@ -314,7 +310,7 @@ where
 
     async fn respond<T>(
         &self,
-        handler: &blocking_mutex::Mutex<M, RefCell<T>>,
+        handler: &blocking_mutex::Mutex<M, T>,
     ) -> Result<(), MdnsIoError<S::Error>>
     where
         T: MdnsHandler,
@@ -364,7 +360,7 @@ where
 
                     loop {
                         let response = match handler.lock(|handler| {
-                            handler.borrow_mut().handle_part(
+                            handler.handle_part(
                                 MdnsRequest::Request {
                                     data: &recv_buf.as_mut()[..len],
                                     legacy: remote.port() != PORT,
@@ -462,7 +458,7 @@ where
 
     async fn delay(&self) {
         let mut b = [0];
-        self.rand.lock(|rand| rand.borrow_mut().fill_bytes(&mut b));
+        self.rand.lock(|rand| rand.fill_bytes(&mut b));
 
         // Generate a delay between 20 and 120 ms, as per spec
         let delay_ms = 20 + (b[0] as u32 * 100 / 256);

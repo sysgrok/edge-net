@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * New `Tcp::bound_to` and `Udp::bound_to`, which bind the sockets to one interface of the stack
 * `TcpAccept::accept` takes the connection attempts from a `TcpListener`, so a SYN waits until `accept` takes it
 * Fix: tasks waiting in `accept` on one `TcpAccept` were stranded when the one registered with the listener was dropped, and woke each other in a loop when more than 8 waited; they now wait in line for the listener
-* New dependency `maitake-sync`. On targets without atomic CAS (for example `riscv32imc`, `thumbv6m` and ESP32-S2), enable the `critical-section` or `unsafe-assume-single-core` feature of `portable-atomic`
+* New dependencies `maitake-sync` and `embassy-sync`: the tasks in `accept` wait in a `maitake-sync` mutex, locked with the `NoopRawMutex` of `embassy-sync`. On targets without atomic CAS (for example `riscv32imc`, `thumbv6m` and ESP32-S2), enable the `critical-section` or `unsafe-assume-single-core` feature of `portable-atomic`
 * Multicast groups are joined on the socket's interface, or on the one with the given IPv4 address, or on the only interface of the stack
 * A received datagram longer than the buffer is reported with `UdpError::Truncated`
 

@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+* Breaking: update to `embassy-sync` 0.9; the raw mutex `M` can be any type that implements `ScopedRawMutex` and `ConstInit` from `mutex-traits`
 * Fix: a panic when `receive` reports a datagram larger than the buffer; such datagrams are now dropped with a warning
 
 ## [0.9.0] - 2026-11-28

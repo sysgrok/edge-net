@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 * Fix the decoding of pad options, which do not have a length (#126)
 * The client skips replies which fail to decode with a warning, like the server does, instead of returning the error (#126)
+* Fix: the broadcast flag used the wrong bit of the `flags` field (#125)
+* Fix the captive-portal URL option (114) being decoded as a `HostName` option (#124)
+* The client requests the captive-portal URL option (114), which the edge-dhcp server sends only when requested (#124)
 
 ## [0.8.1] - 2026-11-28
 * Unit tests for the packet codec, the options builders, `Settings`, and the client and server state machines

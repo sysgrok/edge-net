@@ -177,6 +177,8 @@ impl<'a> Packet<'a> {
     const BOOT_REQUEST: u8 = 1; // From Client
     const BOOT_REPLY: u8 = 2; // From Server
 
+    const BROADCAST_FLAG: u16 = 0x8000;
+
     const SERVER_NAME_AND_FILE_NAME: usize = 64 + 128;
 
     const END: u8 = 255;
@@ -262,7 +264,7 @@ impl<'a> Packet<'a> {
             hops: bytes.byte()?,
             xid: u32::from_be_bytes(bytes.arr()?),
             secs: u16::from_be_bytes(bytes.arr()?),
-            broadcast: u16::from_be_bytes(bytes.arr()?) & 128 != 0,
+            broadcast: u16::from_be_bytes(bytes.arr()?) & Self::BROADCAST_FLAG != 0,
             ciaddr: bytes.arr()?.into(),
             yiaddr: bytes.arr()?.into(),
             siaddr: bytes.arr()?.into(),
@@ -297,7 +299,11 @@ impl<'a> Packet<'a> {
             .byte(self.hops)?
             .push(&u32::to_be_bytes(self.xid))?
             .push(&u16::to_be_bytes(self.secs))?
-            .push(&u16::to_be_bytes(if self.broadcast { 128 } else { 0 }))?
+            .push(&u16::to_be_bytes(if self.broadcast {
+                Self::BROADCAST_FLAG
+            } else {
+                0
+            }))?
             .push(&self.ciaddr.octets())?
             .push(&self.yiaddr.octets())?
             .push(&self.siaddr.octets())?
@@ -404,6 +410,7 @@ impl<'a> Options<'a> {
         DhcpOption::CODE_ROUTER,
         DhcpOption::CODE_SUBNET,
         DhcpOption::CODE_DNS,
+        DhcpOption::CODE_CAPTIVE_URL,
     ];
 
     pub const fn new(options: &'a [DhcpOption<'a>]) -> Self {
@@ -688,7 +695,7 @@ impl DhcpOption<'_> {
 
                     DhcpOption::ClientIdentifier(bytes.remaining())
                 }
-                CAPTIVE_URL => DhcpOption::HostName(
+                CAPTIVE_URL => DhcpOption::CaptiveUrl(
                     core::str::from_utf8(bytes.remaining()).map_err(Error::InvalidUtf8Str)?,
                 ),
                 _ => DhcpOption::Unrecognized(code, bytes.remaining()),
@@ -1106,6 +1113,45 @@ mod test {
         assert!(decoded.options.iter().eq(request.options.iter()));
     }
 
+    /// The broadcast flag is the most significant bit of the `flags` field (RFC 2131, Figure 2)
+    #[test]
+    fn test_broadcast_flag_wire_format() {
+        for (broadcast, flags) in [(true, [0x80, 0x00]), (false, [0x00, 0x00])] {
+            let mut opt_buf = Options::buf();
+            let request = Packet::new_request(
+                [1; 6],
+                1,
+                0,
+                None,
+                broadcast,
+                Options::discover(None, &mut opt_buf),
+            );
+
+            let mut buf = [0; 512];
+            let data = request.encode(&mut buf).unwrap();
+
+            assert_eq!(data[10..12], flags);
+            assert_eq!(Packet::decode(data).unwrap().broadcast, broadcast);
+        }
+
+        // The remaining bits are reserved, and ignored when decoding
+        let mut opt_buf = Options::buf();
+        let request = Packet::new_request(
+            [1; 6],
+            1,
+            0,
+            None,
+            false,
+            Options::discover(None, &mut opt_buf),
+        );
+
+        let mut buf = [0; 512];
+        let len = request.encode(&mut buf).unwrap().len();
+        buf[10..12].copy_from_slice(&[0x7f, 0xff]);
+
+        assert!(!Packet::decode(&buf[..len]).unwrap().broadcast);
+    }
+
     /// Replies are "for us" only when the MAC, the transaction ID and the reply flag all match
     #[test]
     fn test_is_for_us() {
@@ -1212,7 +1258,8 @@ mod test {
             DhcpOption::ParameterRequestList(&[
                 DhcpOption::CODE_ROUTER,
                 DhcpOption::CODE_SUBNET,
-                DhcpOption::CODE_DNS
+                DhcpOption::CODE_DNS,
+                DhcpOption::CODE_CAPTIVE_URL
             ]),
         ]));
 
@@ -1255,6 +1302,30 @@ mod test {
             DhcpOption::IpAddressLeaseTime(3600),
             DhcpOption::Router(Ipv4Addrs::new(&gateways)),
             DhcpOption::DomainNameServer(Ipv4Addrs::new(&dns)),
+            DhcpOption::CaptiveUrl("http://portal"),
+        ]));
+
+        // Parameters which were not requested are not sent
+        let dns_only = Options::new(&[
+            DhcpOption::MessageType(MessageType::Request),
+            DhcpOption::ParameterRequestList(&[DhcpOption::CODE_DNS]),
+        ]);
+        let mut buf = Options::buf();
+        let ack = dns_only.reply(
+            MessageType::Ack,
+            server,
+            3600,
+            &gateways,
+            None,
+            &dns,
+            Some("http://portal"),
+            &mut buf,
+        );
+        assert!(ack.iter().eq([
+            DhcpOption::MessageType(MessageType::Ack),
+            DhcpOption::ServerIdentifier(server),
+            DhcpOption::IpAddressLeaseTime(3600),
+            DhcpOption::DomainNameServer(Ipv4Addrs::new(&dns)),
         ]));
 
         // A NAK carries no configuration
@@ -1286,6 +1357,24 @@ mod test {
             &mut buf,
         );
         assert_eq!(offer.iter().count(), 3);
+    }
+
+    /// The captive-portal URL survives encoding and decoding, and ends up in `Settings`
+    #[test]
+    fn test_captive_url_roundtrip() {
+        let url = "http://portal";
+        let options = [
+            DhcpOption::MessageType(MessageType::Ack),
+            DhcpOption::HostName("host"),
+            DhcpOption::CaptiveUrl(url),
+        ];
+        let packet = Packet::new_request([1; 6], 1, 0, None, false, Options::new(&options));
+
+        let mut buf = [0; 512];
+        let decoded = Packet::decode(packet.encode(&mut buf).unwrap()).unwrap();
+
+        assert!(decoded.options.iter().eq(options));
+        assert_eq!(Settings::new(&decoded).captive_url, Some(url));
     }
 
     /// `Settings` picks the first router and the first two DNS servers from a reply
@@ -1327,8 +1416,7 @@ mod test {
         assert_eq!(settings.subnet, Some(Ipv4Addr::new(255, 255, 255, 0)));
         assert_eq!(settings.dns1, Some(dns[0]));
         assert_eq!(settings.dns2, Some(dns[1]));
-        // The captive URL was not requested, so it is absent
-        assert_eq!(settings.captive_url, None);
+        assert_eq!(settings.captive_url, Some("http://portal"));
 
         // A NAK yields empty settings
         let mut buf = Options::buf();

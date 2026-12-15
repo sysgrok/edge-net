@@ -287,4 +287,44 @@ mod test {
             Some(Error::InvalidFormat)
         );
     }
+
+    #[test]
+    fn inconsistent_header_lengths() {
+        let mut buf = [0u8; 64];
+        let len = encode(&mut buf);
+
+        // A version/IHL byte and an IP total length which contradict each other,
+        // or an IHL below the minimum of 5 words
+        for (vhl, total_len) in [(0x45, 0), (0x45, 19), (0x4f, 20), (0x40, 33), (0x44, 33)] {
+            let mut packet = buf;
+            packet[0] = vhl;
+            packet[2..4].copy_from_slice(&u16::to_be_bytes(total_len));
+
+            // Make sure that it is not (just) the checksum which is wrong
+            if total_len as usize >= Ipv4PacketHeader::MIN_SIZE && vhl != 0x4f {
+                let checksum = Ipv4PacketHeader::checksum(&packet);
+                Ipv4PacketHeader::inject_checksum(&mut packet, checksum);
+            }
+
+            assert_eq!(
+                ip_udp_decode(&packet[..len], None, None).err(),
+                Some(Error::InvalidFormat)
+            );
+        }
+
+        // A UDP length which does not even cover the UDP header, with a matching checksum
+        for udp_len in 0..UdpPacketHeader::SIZE {
+            let mut packet = buf;
+            let udp = &mut packet[Ipv4PacketHeader::MIN_SIZE..len];
+            udp[4..6].copy_from_slice(&u16::to_be_bytes(udp_len as _));
+
+            let checksum = UdpPacketHeader::checksum(&udp[..udp_len], *SRC.ip(), *DST.ip());
+            UdpPacketHeader::inject_checksum(udp, checksum);
+
+            assert_eq!(
+                ip_udp_decode(&packet[..len], None, None).err(),
+                Some(Error::InvalidFormat)
+            );
+        }
+    }
 }

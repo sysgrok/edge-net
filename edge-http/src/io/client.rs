@@ -193,7 +193,7 @@ where
                 None,
                 true,
                 http11,
-                Framing::ChunkedIfUnspecified,
+                Framing::for_request(method, true),
                 &mut *io,
             )
             .await
@@ -513,7 +513,7 @@ where
 #[cfg(test)]
 #[allow(clippy::large_futures)]
 mod test {
-    use core::cell::RefCell;
+    use core::cell::{Ref, RefCell};
     use core::net::SocketAddr;
 
     use embassy_futures::block_on;
@@ -529,22 +529,37 @@ mod test {
 
     struct Inner<'a> {
         input: &'a [u8],
+        /// Where the writes go; they are discarded if it is empty
+        output: &'a mut [u8],
+        output_len: usize,
         connects: usize,
         close_fails: bool,
         aborts: usize,
     }
 
-    /// A network whose sockets all read from one fixed input; writes are discarded
+    /// A network whose sockets all read from one fixed input and write to one output
     struct MockNet<'a>(RefCell<Inner<'a>>);
 
     impl<'a> MockNet<'a> {
+        /// A network whose writes are discarded
         fn new(input: &'a [u8]) -> Self {
+            Self::with_output(input, &mut [])
+        }
+
+        fn with_output(input: &'a [u8], output: &'a mut [u8]) -> Self {
             Self(RefCell::new(Inner {
                 input,
+                output,
+                output_len: 0,
                 connects: 0,
                 close_fails: false,
                 aborts: 0,
             }))
+        }
+
+        /// The bytes written so far
+        fn output(&self) -> Ref<'_, [u8]> {
+            Ref::map(self.0.borrow(), |inner| &inner.output[..inner.output_len])
         }
     }
 
@@ -583,6 +598,14 @@ mod test {
 
     impl Write for MockSocket<'_, '_> {
         async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+            let mut inner = self.0.borrow_mut();
+            let inner = &mut *inner;
+
+            if !inner.output.is_empty() {
+                inner.output[inner.output_len..][..buf.len()].copy_from_slice(buf);
+                inner.output_len += buf.len();
+            }
+
             Ok(buf.len())
         }
 
@@ -750,16 +773,51 @@ mod test {
     }
 
     #[test]
+    fn test_request_framing() {
+        let mut buf = [0; 512];
+        let mut output = [0; 256];
+
+        block_on(async {
+            let net = MockNet::with_output(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n\
+                  HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+                &mut output,
+            );
+            let mut connection = Connection::<_, 8>::new(&mut buf, &net, ADDR);
+
+            // A GET goes without body headers, a POST is chunked
+            for method in [Method::Get, Method::Post] {
+                connection
+                    .initiate_request(true, method, "/", &[])
+                    .await
+                    .unwrap();
+                connection.initiate_response().await.unwrap();
+                connection.complete().await.unwrap();
+            }
+
+            assert_eq!(
+                &net.output()[..],
+                &b"GET / HTTP/1.1\r\nConnection: Keep-Alive\r\n\r\n\
+                   POST / HTTP/1.1\r\nConnection: Keep-Alive\r\nTransfer-Encoding: Chunked\r\n\r\n\
+                   0\r\n\r\n"[..]
+            );
+        })
+    }
+
+    #[test]
     fn test_ws_upgrade_response() {
+        let mut buf = [0; 512];
+        let mut output = [0; 256];
+
         block_on(async {
             // RFC 6455's sample nonce and the matching accept key
             let nonce = *b"the sample nonce";
-            let net = MockNet::new(
+            let net = MockNet::with_output(
                 b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
                   Upgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\nws",
+                &mut output,
             );
 
-            let mut buf = [0; 512];
             let mut connection = Connection::<_, 8>::new(&mut buf, &net, ADDR);
             let mut key_buf = [0; MAX_BASE64_KEY_LEN];
             connection
@@ -767,6 +825,13 @@ mod test {
                 .await
                 .unwrap();
             connection.initiate_response().await.unwrap();
+
+            // No body headers, no body, and no headers for the missing `Host` and `Origin`
+            assert_eq!(
+                &net.output()[..],
+                &b"GET /ws HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+                   Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"[..]
+            );
 
             let mut accept_buf = [0; MAX_BASE64_KEY_RESPONSE_LEN];
             assert!(connection

@@ -979,10 +979,12 @@ pub mod ws {
     pub const MAX_BASE64_KEY_LEN: usize = 28;
     pub const MAX_BASE64_KEY_RESPONSE_LEN: usize = 33;
 
-    pub const UPGRADE_REQUEST_HEADERS_LEN: usize = 7;
+    pub const UPGRADE_REQUEST_HEADERS_LEN: usize = 6;
     pub const UPGRADE_RESPONSE_HEADERS_LEN: usize = 3;
 
     /// Return ready-to-use WS upgrade request headers
+    ///
+    /// The entries for a missing `host` or `origin` have an empty name and are not headers.
     ///
     /// Parameters:
     /// - `host`: The `Host` header, if present
@@ -1003,7 +1005,6 @@ pub mod ws {
         [
             host,
             origin,
-            ("Content-Length", "0"),
             ("Connection", "Upgrade"),
             ("Upgrade", "websocket"),
             ("Sec-WebSocket-Version", version.unwrap_or("13")),
@@ -1754,14 +1755,16 @@ mod test {
         let mut key_buf = [0u8; MAX_BASE64_KEY_LEN];
         let request =
             upgrade_request_headers(Some("example.com"), None, None, &nonce, &mut key_buf);
-        assert_eq!(request[0], ("Host", "example.com"));
-        assert_eq!(request[1], ("", ""));
-        assert_eq!(request[3], ("Connection", "Upgrade"));
-        assert_eq!(request[4], ("Upgrade", "websocket"));
-        assert_eq!(request[5], ("Sec-WebSocket-Version", "13"));
         assert_eq!(
-            request[6],
-            ("Sec-WebSocket-Key", "AQEBAQEBAQEBAQEBAQEBAQ==")
+            request,
+            [
+                ("Host", "example.com"),
+                ("", ""),
+                ("Connection", "Upgrade"),
+                ("Upgrade", "websocket"),
+                ("Sec-WebSocket-Version", "13"),
+                ("Sec-WebSocket-Key", "AQEBAQEBAQEBAQEBAQEBAQ=="),
+            ]
         );
 
         assert!(is_upgrade_request(Method::Get, request));

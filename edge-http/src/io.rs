@@ -203,6 +203,9 @@ impl<'b, const N: usize> RequestHeaders<'b, N> {
     }
 
     /// Send the headers to the output stream, returning the connection type and body type
+    ///
+    /// Without body headers, a GET, HEAD, DELETE, OPTIONS, TRACE or CONNECT request has no body,
+    /// whatever `chunked_if_unspecified` says.
     pub async fn send<W>(
         &self,
         chunked_if_unspecified: bool,
@@ -218,7 +221,7 @@ impl<'b, const N: usize> RequestHeaders<'b, N> {
                 None,
                 true,
                 self.http11,
-                Framing::from_chunked_if_unspecified(chunked_if_unspecified),
+                Framing::for_request(self.method, chunked_if_unspecified),
                 output,
             )
             .await
@@ -324,6 +327,20 @@ pub(crate) fn response_has_no_body(method: Method, status: u16) -> bool {
     method == Method::Head || matches!(status, 100..=199 | 204 | 304)
 }
 
+/// Whether the semantics of `method` give no meaning to request content, so that a request
+/// without body headers needs none
+const fn request_needs_no_body_headers(method: Method) -> bool {
+    matches!(
+        method,
+        Method::Get
+            | Method::Head
+            | Method::Delete
+            | Method::Options
+            | Method::Trace
+            | Method::Connect
+    )
+}
+
 /// Whether `status` is an interim response, which a final response follows
 pub(crate) const fn is_interim(status: u16) -> bool {
     matches!(status, 100 | 102..=199)
@@ -363,6 +380,8 @@ pub(crate) enum Framing {
     ChunkedIfUnspecified,
     /// The message has no body whatever its headers say; no body type header is added
     NoBody,
+    /// As `Default`, but no body type header is added if the headers declare none
+    EmptyIfUnspecified,
 }
 
 impl Framing {
@@ -371,6 +390,15 @@ impl Framing {
             Self::ChunkedIfUnspecified
         } else {
             Self::Default
+        }
+    }
+
+    /// The framing for sending a request with `method`
+    pub(crate) const fn for_request(method: Method, chunked_if_unspecified: bool) -> Self {
+        if request_needs_no_body_headers(method) {
+            Self::EmptyIfUnspecified
+        } else {
+            Self::from_chunked_if_unspecified(chunked_if_unspecified)
         }
     }
 }
@@ -519,7 +547,9 @@ where
         raw::send_header(name, value, &mut output).await?;
     }
 
-    if headers_body_type.is_none() && framing != Framing::NoBody {
+    if headers_body_type.is_none()
+        && !matches!(framing, Framing::NoBody | Framing::EmptyIfUnspecified)
+    {
         let mut buf = heapless::String::new();
 
         if let Some((name, value)) = body_type.raw_header(&mut buf) {
@@ -1364,6 +1394,10 @@ mod raw {
         let mut body = None;
 
         for (name, value) in headers.into_iter() {
+            if name.is_empty() {
+                continue;
+            }
+
             let header_connection =
                 ConnectionType::from_header(name, str::from_utf8(value).unwrap_or(""));
 
@@ -1546,33 +1580,54 @@ pub(crate) mod test {
 
     #[test]
     fn test_request_headers_defaults() {
+        let mut out = [0u8; 256];
+
         block_on(async {
-            // A request without body headers gets an explicit zero content length,
+            // A GET without body headers is sent without them, even when chunked is asked for
+            for chunked_if_unspecified in [false, true] {
+                let mut w = SliceWrite(&mut out, 0);
+                let request = RequestHeaders::<8>::new();
+                let (_, body_type) = request.send(chunked_if_unspecified, &mut w).await.unwrap();
+                assert_eq!(body_type, BodyType::ContentLen(0));
+                let len = w.1;
+                assert_eq!(
+                    &out[..len],
+                    &b"GET / HTTP/1.1\r\nConnection: Keep-Alive\r\n\r\n"[..]
+                );
+            }
+
+            // A POST without body headers gets an explicit zero content length,
             // or is upgraded to chunked when asked to
-            let mut out = [0u8; 128];
+            let mut request = RequestHeaders::<8>::new();
+            request.method = Method::Post;
+
             let mut w = SliceWrite(&mut out, 0);
-            let request = RequestHeaders::<8>::new();
             let (_, body_type) = request.send(false, &mut w).await.unwrap();
             assert_eq!(body_type, BodyType::ContentLen(0));
             let len = w.1;
             assert_eq!(
                 &out[..len],
-                &b"GET / HTTP/1.1\r\nConnection: Keep-Alive\r\nContent-Length: 0\r\n\r\n"[..]
+                &b"POST / HTTP/1.1\r\nConnection: Keep-Alive\r\nContent-Length: 0\r\n\r\n"[..]
             );
 
-            let mut out = [0u8; 128];
             let mut w = SliceWrite(&mut out, 0);
             let (_, body_type) = request.send(true, &mut w).await.unwrap();
             assert_eq!(body_type, BodyType::Chunked);
             let len = w.1;
             assert_eq!(
                 &out[..len],
-                &b"GET / HTTP/1.1\r\nConnection: Keep-Alive\r\nTransfer-Encoding: Chunked\r\n\r\n"
+                &b"POST / HTTP/1.1\r\nConnection: Keep-Alive\r\nTransfer-Encoding: Chunked\r\n\r\n"
                     [..]
             );
 
+            // A body type in the headers of a GET is kept
+            let mut request = RequestHeaders::<8>::new();
+            request.headers.set("Content-Length", "3");
+            let mut w = SliceWrite(&mut out, 0);
+            let (_, body_type) = request.send(true, &mut w).await.unwrap();
+            assert_eq!(body_type, BodyType::ContentLen(3));
+
             // HTTP/1.0 defaults to a closed connection
-            let mut out = [0u8; 128];
             let mut w = SliceWrite(&mut out, 0);
             let mut request = RequestHeaders::<8>::new();
             request.http11 = false;
@@ -1580,6 +1635,35 @@ pub(crate) mod test {
             assert_eq!(connection_type, ConnectionType::Close);
             let len = w.1;
             assert!(out[..len].starts_with(b"GET / HTTP/1.0\r\nConnection: Close\r\n"));
+        })
+    }
+
+    #[test]
+    fn test_upgrade_request_headers() {
+        let mut out = [0u8; 256];
+        let mut key_buf = [0; crate::ws::MAX_BASE64_KEY_LEN];
+
+        block_on(async {
+            // A WebSocket upgrade request has no body headers, even when chunked is asked for
+            let mut w = SliceWrite(&mut out, 0);
+            let mut request = RequestHeaders::<8>::new();
+            request.headers.set_ws_upgrade_request_headers(
+                Some("example.com"),
+                None,
+                None,
+                b"the sample nonce",
+                &mut key_buf,
+            );
+            let (connection_type, body_type) = request.send(true, &mut w).await.unwrap();
+            assert_eq!(connection_type, ConnectionType::Upgrade);
+            assert_eq!(body_type, BodyType::ContentLen(0));
+            let len = w.1;
+            assert_eq!(
+                &out[..len],
+                &b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\n\
+                   Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"[..]
+            );
         })
     }
 

@@ -177,7 +177,8 @@ mod test {
             DhcpOption::ParameterRequestList(&[
                 DhcpOption::CODE_ROUTER,
                 DhcpOption::CODE_SUBNET,
-                DhcpOption::CODE_DNS
+                DhcpOption::CODE_DNS,
+                DhcpOption::CODE_CAPTIVE_URL
             ]),
         ]));
 

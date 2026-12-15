@@ -704,6 +704,9 @@ impl<const P: usize, const B: usize, const N: usize> Server<P, B, N> {
     ///   It is up to the caller to wrap their complete or partial handling logic with
     ///   `edge_nal::with_timeout`, or its whole handler with `edge_nal::WithTimeout`, so as to establish
     ///   a global or semi-global request-response timeout.
+    /// - Without timeouts, a connection whose peer is gone without closing it, for example after
+    ///   a network interface went down, keeps its handler task busy until the TCP stack drops it,
+    ///   if ever. Once all handler tasks are busy, no new connections are served.
     ///
     /// A note on concurrent connection acceptance:
     /// - All handler tasks concurrently call `accept()` to maximize connection acceptance capacity.
@@ -727,7 +730,6 @@ impl<const P: usize, const B: usize, const N: usize> Server<P, B, N> {
     ///   and the connection - in the absence of other timeouts - will remain active forever.
     /// - `acceptor`: An implementation of `edge_nal::TcpAccept` to accept incoming connections
     /// - `handler`: An implementation of `Handler` to handle incoming requests
-    ///   If not provided, a default timeout of 50 seconds is used.
     #[inline(never)]
     #[cold]
     pub async fn run<A, H>(
@@ -820,6 +822,10 @@ impl<const P: usize, const B: usize, const N: usize> Server<P, B, N> {
     /// The function does NOT establish timeouts by default (except optional keepalive timeout):
     /// - Wrap the acceptor with `edge_nal::WithTimeout` to set socket-level timeouts
     /// - Wrap handler logic with `edge_nal::with_timeout` for request-response timeouts
+    ///
+    /// Without timeouts, a connection whose peer is gone without closing it, for example after
+    /// a network interface went down, keeps its worker task busy until the TCP stack drops it,
+    /// if ever.
     ///
     /// # Parameters
     ///

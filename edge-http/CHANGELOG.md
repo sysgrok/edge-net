@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Update to `embassy-sync` 0.9
 * Breaking: `ws::upgrade_request_headers` leaves out `Content-Length: 0`, which some servers refuse, for example Python `websockets` before 16.0; `UPGRADE_REQUEST_HEADERS_LEN` is 6 (#121)
 * Fix: a GET, HEAD, DELETE, OPTIONS, TRACE or CONNECT request without body headers, including a WebSocket upgrade request, is sent without a body and without body headers; the client sent it chunked. A body for such a request needs a `Content-Length` or `Transfer-Encoding` header
+* Fix: the docs of `Server::run` claimed a default keep-alive timeout of 50 seconds; there is none. The server examples now close idle connections and time out reads and writes, so that a peer which is gone does not keep a handler task busy (#38)
 * Fix: headers with an empty name, such as the entries `ws::upgrade_request_headers` returns for a missing `Host` or `Origin`, are no longer sent as `: ` lines
 
 ## [0.9.0] - 2026-11-28

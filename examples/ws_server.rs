@@ -4,7 +4,7 @@ use edge_http::io::server::{Connection, DefaultServer, Handler};
 use edge_http::io::Error;
 use edge_http::ws::MAX_BASE64_KEY_RESPONSE_LEN;
 use edge_http::Method;
-use edge_nal::TcpBind;
+use edge_nal::{TcpBind, WithTimeout};
 use edge_ws::{FrameHeader, FrameType};
 
 use embedded_io_async::{Read, Write};
@@ -30,7 +30,12 @@ pub async fn run(server: &mut DefaultServer) -> Result<(), anyhow::Error> {
         .bind(addr.parse().unwrap())
         .await?;
 
-    server.run(None, acceptor, WsHandler).await?;
+    // Close connections idle for 15 s, and time out each read and write after 60 s,
+    // so that a peer which is gone does not keep a handler task busy. The read timeout
+    // also closes a WebSocket session in which the client sends nothing for 60 s
+    server
+        .run(Some(15_000), WithTimeout::new(60_000, acceptor), WsHandler)
+        .await?;
 
     Ok(())
 }

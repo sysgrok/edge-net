@@ -3,7 +3,7 @@ use core::fmt::{Debug, Display};
 use edge_http::io::server::{Connection, DefaultServer, Handler};
 use edge_http::io::Error;
 use edge_http::Method;
-use edge_nal::TcpBind;
+use edge_nal::{TcpBind, WithTimeout};
 
 use embedded_io_async::{Read, Write};
 
@@ -28,7 +28,15 @@ pub async fn run(server: &mut DefaultServer) -> Result<(), anyhow::Error> {
         .bind(addr.parse().unwrap())
         .await?;
 
-    server.run(None, acceptor, HttpHandler).await?;
+    // Close connections idle for 15 s, and time out each read and write after 15 s,
+    // so that a peer which is gone does not keep a handler task busy
+    server
+        .run(
+            Some(15_000),
+            WithTimeout::new(15_000, acceptor),
+            HttpHandler,
+        )
+        .await?;
 
     Ok(())
 }

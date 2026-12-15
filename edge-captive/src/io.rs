@@ -81,6 +81,15 @@ where
 
         let (len, remote) = udp.receive(rx_buf).await.map_err(DnsIoError::IoError)?;
 
+        // For a truncated datagram, `receive` returns its full length
+        if len > rx_buf.len() {
+            warn!(
+                "Dropping a truncated message of {} bytes from {}",
+                len, remote
+            );
+            continue;
+        }
+
         let request = &rx_buf[..len];
 
         debug!("Received {} bytes from {}", request.len(), remote);

@@ -30,3 +30,7 @@ embassy-futures = { workspace = true, optional = true }
 embassy-time = { workspace = true, default-features = false, optional = true }
 edge-nal = { workspace = true, optional = true }
 edge-raw = { workspace = true, default-features = false }
+
+[dev-dependencies]
+# The client tests need a time driver
+embassy-time = { workspace = true, features = ["std", "generic-queue-64"] }

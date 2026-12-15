@@ -645,7 +645,14 @@ impl DhcpOption<'_> {
     pub const CODE_CAPTIVE_URL: u8 = DhcpOption::CaptiveUrl("").code();
 
     fn decode<'o>(bytes: &mut BytesIn<'o>) -> Result<Option<DhcpOption<'o>>, Error> {
-        let code = bytes.byte()?;
+        // Pad options have no length byte
+        let code = loop {
+            let code = bytes.byte()?;
+            if code != Packet::PAD {
+                break code;
+            }
+        };
+
         if code == Packet::END {
             Ok(None)
         } else {
@@ -1009,6 +1016,66 @@ mod test {
                 assert_eq!(Packet::decode(data), Err(super::Error::InvalidPacket));
             }
         }
+    }
+
+    /// Pad options consist of just a code, without a length (RFC 2132, Section 3.1),
+    /// and are skipped wherever they are
+    #[test]
+    fn test_decode_pad_options() {
+        const END: u8 = Packet::END;
+        const PAD: u8 = Packet::PAD;
+
+        let mut packet = [0; 260];
+        packet[..4].copy_from_slice(&[2, 1, 6, 0]);
+        packet[236..240].copy_from_slice(&[99, 130, 83, 99]);
+
+        for options in [
+            &[
+                PAD,
+                super::DHCP_MESSAGE_TYPE,
+                1,
+                5,
+                super::HOST_NAME,
+                1,
+                b'h',
+                END,
+            ][..],
+            &[
+                super::DHCP_MESSAGE_TYPE,
+                1,
+                5,
+                PAD,
+                super::HOST_NAME,
+                1,
+                b'h',
+                END,
+            ][..],
+            &[
+                super::DHCP_MESSAGE_TYPE,
+                1,
+                5,
+                PAD,
+                PAD,
+                super::HOST_NAME,
+                1,
+                b'h',
+                PAD,
+                END,
+            ][..],
+        ] {
+            let data = &mut packet[..240 + options.len()];
+            data[240..].copy_from_slice(options);
+
+            assert!(Packet::decode(data).unwrap().options.iter().eq([
+                DhcpOption::MessageType(MessageType::Ack),
+                DhcpOption::HostName("h"),
+            ]));
+        }
+
+        // Padding does not replace the end option
+        let data = &mut packet[..242];
+        data[240..].copy_from_slice(&[PAD, PAD]);
+        assert_eq!(Packet::decode(data).err(), Some(Error::DataUnderflow));
     }
 
     /// A request encodes to the minimum BOOTP size and decodes back to itself

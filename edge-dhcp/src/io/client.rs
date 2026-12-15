@@ -215,7 +215,11 @@ impl Lease {
                 .await
                 .map_err(Error::Io)?;
 
-            if let Either::First(result) = select(socket.receive(buf), Timer::after(timeout)).await
+            // A reply for another client does not end the wait
+            let deadline = Instant::now() + timeout;
+
+            while let Either::First(result) =
+                select(receive_untruncated(socket, buf), Timer::at(deadline)).await
             {
                 // Nasty but necessary to avoid Rust's borrow checker not dealing
                 // with the non-lexical lifetimes involved here
@@ -292,7 +296,11 @@ impl Lease {
                 .await
                 .map_err(Error::Io)?;
 
-            if let Either::First(result) = select(socket.receive(buf), Timer::after(timeout)).await
+            // A reply for another client does not use up a retry
+            let deadline = Instant::now() + timeout;
+
+            while let Either::First(result) =
+                select(receive_untruncated(socket, buf), Timer::at(deadline)).await
             {
                 let (len, _remote) = result.map_err(Error::Io)?;
 
@@ -335,5 +343,181 @@ impl Lease {
     unsafe fn unsafe_reborrow<'a>(buf: &mut [u8]) -> &'a mut [u8] {
         let len = buf.len();
         unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr(), len) }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    extern crate std;
+
+    use std::collections::VecDeque;
+    use std::vec::Vec;
+
+    use edge_nal::io::ErrorType;
+    use embassy_futures::block_on;
+    use rand_core::{Infallible, TryRng};
+
+    use crate::{DhcpOption, MessageType};
+
+    use super::*;
+
+    const MAC: [u8; 6] = [1, 2, 3, 4, 5, 6];
+    const IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 5);
+    const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+
+    /// A deterministic "random" number generator handing out consecutive numbers
+    struct Counter(u32);
+
+    impl TryRng for Counter {
+        type Error = Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            self.0 += 1;
+            Ok(self.0)
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            Ok(self.try_next_u32()? as u64)
+        }
+
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+            for byte in dest {
+                *byte = self.try_next_u32()? as u8;
+            }
+            Ok(())
+        }
+    }
+
+    /// What the client receives next
+    #[derive(Clone, Copy)]
+    enum Incoming {
+        /// The reply to the client's last request
+        Reply,
+        /// A reply meant for another client: the same, but with another transaction ID
+        Foreign,
+        /// A datagram larger than the receive buffer
+        Truncated,
+        /// Nothing, until the client stops waiting
+        Silence,
+    }
+
+    /// A socket that plays the server side
+    struct Socket {
+        reply: MessageType,
+        incoming: VecDeque<Incoming>,
+        sent: Vec<Vec<u8>>,
+    }
+
+    impl Socket {
+        fn new(reply: MessageType, incoming: &[Incoming]) -> Self {
+            Self {
+                reply,
+                incoming: incoming.iter().copied().collect(),
+                sent: Vec::new(),
+            }
+        }
+    }
+
+    impl ErrorType for Socket {
+        type Error = edge_nal::io::ErrorKind;
+    }
+
+    impl UdpSend for Socket {
+        async fn send(&mut self, _remote: SocketAddr, data: &[u8]) -> Result<(), Self::Error> {
+            self.sent.push(data.to_vec());
+
+            Ok(())
+        }
+    }
+
+    impl UdpReceive for Socket {
+        async fn receive(&mut self, buf: &mut [u8]) -> Result<(usize, SocketAddr), Self::Error> {
+            let server = SocketAddr::V4(SocketAddrV4::new(SERVER_IP, DEFAULT_SERVER_PORT));
+
+            let xid_offset = match self.incoming.pop_front().unwrap_or(Incoming::Silence) {
+                Incoming::Reply => 0,
+                Incoming::Foreign => 1,
+                Incoming::Truncated => return Ok((buf.len() + 1, server)),
+                Incoming::Silence => core::future::pending().await,
+            };
+
+            let request = Packet::decode(self.sent.last().unwrap()).unwrap();
+
+            let options = [
+                DhcpOption::MessageType(self.reply),
+                DhcpOption::ServerIdentifier(SERVER_IP),
+            ];
+            let mut reply = request.new_reply(Some(IP), Options::new(&options));
+            reply.xid += xid_offset;
+
+            Ok((reply.encode(buf).unwrap().len(), server))
+        }
+    }
+
+    #[test]
+    fn discover_waits_past_other_datagrams() {
+        let mut client = dhcp::client::Client::new(Counter(0), MAC);
+        let mut socket = Socket::new(
+            MessageType::Offer,
+            &[Incoming::Foreign, Incoming::Truncated, Incoming::Reply],
+        );
+        let mut buf = [0; 1500];
+
+        let settings = block_on(Lease::discover(
+            &mut client,
+            &mut socket,
+            &mut buf,
+            Duration::from_secs(10),
+        ))
+        .unwrap();
+
+        assert_eq!(settings.ip, IP);
+        // Neither datagram before the reply made the client send a new DISCOVER
+        assert_eq!(socket.sent.len(), 1);
+    }
+
+    #[test]
+    fn discover_resends_after_the_timeout() {
+        let mut client = dhcp::client::Client::new(Counter(0), MAC);
+        let mut socket = Socket::new(
+            MessageType::Offer,
+            &[Incoming::Foreign, Incoming::Silence, Incoming::Reply],
+        );
+        let mut buf = [0; 1500];
+        let timeout = Duration::from_millis(100);
+
+        let start = Instant::now();
+        let settings =
+            block_on(Lease::discover(&mut client, &mut socket, &mut buf, timeout)).unwrap();
+
+        assert_eq!(settings.ip, IP);
+        assert_eq!(socket.sent.len(), 2);
+        assert!(Instant::now() - start >= timeout);
+    }
+
+    #[test]
+    fn request_waits_past_other_datagrams() {
+        let mut client = dhcp::client::Client::new(Counter(0), MAC);
+        let mut socket = Socket::new(
+            MessageType::Ack,
+            &[Incoming::Foreign, Incoming::Truncated, Incoming::Reply],
+        );
+        let mut buf = [0; 1500];
+
+        // With one try, a datagram that is not the reply must not end the request
+        let settings = block_on(Lease::request(
+            &mut client,
+            &mut socket,
+            &mut buf,
+            SERVER_IP,
+            IP,
+            true,
+            Duration::from_secs(10),
+            1,
+        ))
+        .unwrap();
+
+        assert_eq!(settings.map(|settings| settings.ip), Some(IP));
+        assert_eq!(socket.sent.len(), 1);
     }
 }

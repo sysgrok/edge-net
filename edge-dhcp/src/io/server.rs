@@ -62,7 +62,7 @@ where
     );
 
     loop {
-        let (len, remote) = socket.receive(buf).await.map_err(Error::Io)?;
+        let (len, remote) = receive_untruncated(socket, buf).await.map_err(Error::Io)?;
         let packet = &buf[..len];
 
         let request = match Packet::decode(packet) {

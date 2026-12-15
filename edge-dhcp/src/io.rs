@@ -1,6 +1,8 @@
 use core::fmt::{self, Debug};
 use core::net::{SocketAddr, SocketAddrV4};
 
+use edge_nal::UdpReceive;
+
 use crate as dhcp;
 
 pub mod client;
@@ -61,3 +63,26 @@ where
 }
 
 impl<E> core::error::Error for Error<E> where E: core::error::Error {}
+
+/// Receive a datagram that fits into `buf`, dropping truncated ones.
+async fn receive_untruncated<S>(
+    socket: &mut S,
+    buf: &mut [u8],
+) -> Result<(usize, SocketAddr), S::Error>
+where
+    S: UdpReceive,
+{
+    loop {
+        let (len, remote) = socket.receive(buf).await?;
+
+        // For a truncated datagram, `receive` returns its full length
+        if len <= buf.len() {
+            break Ok((len, remote));
+        }
+
+        warn!(
+            "Dropping a truncated datagram of {} bytes from {}",
+            len, remote
+        );
+    }
+}

@@ -279,3 +279,6 @@ impl Handler for HttpHandler {
 
 HTTPS server with embassy and embedded-tls [here](https://github.com/esp-rs/esp-mbedtls/blob/main/examples/edge_server.rs)
 
+#### Multipart form upload
+
+`multipart/form-data` file upload (plain HTML form, no `alloc`) with nostd-multipart [here](https://github.com/CarloTUM/nostd-multipart/blob/master/examples/edge-http-upload/src/main.rs)
